@@ -61,6 +61,7 @@ source install.sh      # macOS/Linux
 
 ## Recent Updates
 Based on recent git history:
+- `v1.6.8`: 优化封装预览显示，调整搜索栏控件次序与希腊字母按钮大小，优化插件主窗口与导入窗口尺寸，默认 3D 文件格式设置为 STEP。
 - `v1.6.7`：合并了上游 `v1.6.4`、`v1.6.5`、`v1.6.6` 和 `v1.6.7` 的修复补丁：
     * JLCPCB 搜索支持，默认选择中文立创商城（SZLCSC）：GUI 界面增加 Global (JLCPCB) / China (SZLCSC) 切换，CLI 增加 --region cn 选项，支持人民币 ¥ 价格显示。
     * AppImage 与 SSL 兼容增强：延迟导入 ssl 模块并增加 curl 子进程降级逻辑，解决 Linux / KiCad AppImage 运行时的 SSL 冲突。

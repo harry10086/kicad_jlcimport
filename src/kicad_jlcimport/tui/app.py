@@ -241,7 +241,7 @@ class MetadataEditScreen(Screen):
                 ("Prefer STEP format", 1),
                 ("Import both formats", 2),
             ]
-            yield Select(choices, value=0, id="meta-model-format", allow_blank=False)
+            yield Select(choices, value=1, id="meta-model-format", allow_blank=False)
             with Horizontal(id="meta-buttons"):
                 yield Button("OK", id="meta-ok", variant="success")
                 yield Button("Cancel", id="meta-cancel")

@@ -1079,12 +1079,12 @@ class MetadataEditDialog(wx.Dialog):
         super().__init__(
             parent,
             title="Edit Metadata",
-            size=(540, 480),
+            size=(720, 520),
             style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER,
         )
         self._build_ui(metadata)
-        self.Fit()  # shrink-to-fit after all widgets are created
-        self.SetMinSize(self.GetSize())  # prevent it being squashed below fit size
+        self.SetMinSize((580, 460))
+        self.SetSize((720, 520))
         self.Centre()
 
     def _build_ui(self, metadata: dict):
@@ -1140,7 +1140,7 @@ class MetadataEditDialog(wx.Dialog):
             "Import both formats",
         ]
         self._model_format = wx.Choice(self, choices=choices)
-        self._model_format.SetSelection(0)
+        self._model_format.SetSelection(1)
         self._model_format.SetToolTip(
             "Select 3D model format:\n1. Prefer WRL: use WRL if available, fallback to STEP.\n2. Prefer STEP: use STEP if available, fallback to WRL.\n3. Both: import both formats.\nGreyed out when using a KiCad library footprint."
         )
@@ -1352,7 +1352,7 @@ class _SpinnerOverlay(wx.Window):
 
 class JLCImportDialog(wx.Dialog):
     def __init__(self, parent, board, project_dir=None, kicad_version=None, global_lib_dir="", on_close=None):
-        super().__init__(parent, title="JLCImport", size=(1050, 780), style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER)
+        super().__init__(parent, title="JLCImport", size=(1200, 800), style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER)
         self.board = board
         self._project_dir = project_dir  # Used when board is None (standalone mode)
         self._kicad_version = kicad_version or DEFAULT_KICAD_VERSION
@@ -1446,15 +1446,26 @@ class JLCImportDialog(wx.Dialog):
         self.search_input.Bind(wx.EVT_TEXT_ENTER, self._on_search)
         self.search_input.Bind(wx.EVT_TEXT, self._on_search_text_changed)
         hbox_search.Add(self.search_input, 1, wx.EXPAND | wx.RIGHT, 5)
+
         # Symbol shortcut buttons: insert Ω / μ at cursor position in search box
-        self._btn_ohm = wx.Button(panel, label="\u03a9", style=wx.BU_EXACTFIT)
+        sym_font = panel.GetFont()
+        sym_font.SetPointSize(sym_font.GetPointSize() + 1)
+
+        self._btn_ohm = wx.Button(panel, label="\u03a9", size=(34, -1))
+        self._btn_ohm.SetFont(sym_font)
         self._btn_ohm.SetToolTip("Insert \u03a9 (Ohm) into search")
         self._btn_ohm.Bind(wx.EVT_BUTTON, lambda e: self._insert_symbol("\u03a9"))
         hbox_search.Add(self._btn_ohm, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 3)
-        self._btn_micro = wx.Button(panel, label="\u03bc", style=wx.BU_EXACTFIT)
+
+        self._btn_micro = wx.Button(panel, label="\u03bc", size=(34, -1))
+        self._btn_micro.SetFont(sym_font)
         self._btn_micro.SetToolTip("Insert \u03bc (micro) into search")
         self._btn_micro.Bind(wx.EVT_BUTTON, lambda e: self._insert_symbol("\u03bc"))
         hbox_search.Add(self._btn_micro, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 5)
+
+        self.search_btn = wx.Button(panel, label="Search")
+        self.search_btn.Bind(wx.EVT_BUTTON, self._on_search)
+        hbox_search.Add(self.search_btn, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 10)
 
         self._region_choices = ["China (SZLCSC / 立创商城)", "Global (JLCPCB)"]
         self._region_values = ["cn", "global"]
@@ -1464,11 +1475,7 @@ class JLCImportDialog(wx.Dialog):
         self.region_choice.SetSelection(sel)
         self.region_choice.Bind(wx.EVT_CHOICE, self._on_region_change)
         hbox_search.Add(wx.StaticText(panel, label="Region"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 4)
-        hbox_search.Add(self.region_choice, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 5)
-
-        self.search_btn = wx.Button(panel, label="Search")
-        self.search_btn.Bind(wx.EVT_BUTTON, self._on_search)
-        hbox_search.Add(self.search_btn, 0)
+        hbox_search.Add(self.region_choice, 0, wx.ALIGN_CENTER_VERTICAL)
         search_box.Add(hbox_search, 0, wx.EXPAND | wx.ALL, 5)
 
         # Filter row
@@ -1511,14 +1518,14 @@ class JLCImportDialog(wx.Dialog):
 
         # --- Results list ---
         self.results_list = wx.ListCtrl(panel, style=wx.LC_REPORT | wx.LC_SINGLE_SEL)
-        self.results_list.InsertColumn(0, "LCSC", width=80)
-        self.results_list.InsertColumn(1, "Type", width=55)
-        self.results_list.InsertColumn(2, "Price", width=60)
-        self.results_list.InsertColumn(3, "Stock", width=75)
-        self.results_list.InsertColumn(4, "Brand", width=100)
-        self.results_list.InsertColumn(5, "Part", width=180)
-        self.results_list.InsertColumn(6, "Package", width=80)
-        self.results_list.InsertColumn(7, "Description", width=280)
+        self.results_list.InsertColumn(0, "LCSC", width=85)
+        self.results_list.InsertColumn(1, "Type", width=60)
+        self.results_list.InsertColumn(2, "Price", width=65)
+        self.results_list.InsertColumn(3, "Stock", width=80)
+        self.results_list.InsertColumn(4, "Brand", width=110)
+        self.results_list.InsertColumn(5, "Part", width=200)
+        self.results_list.InsertColumn(6, "Package", width=90)
+        self.results_list.InsertColumn(7, "Description", width=350)
         self.results_list.Bind(wx.EVT_LIST_ITEM_SELECTED, self._on_result_select)
         self.results_list.Bind(wx.EVT_LIST_COL_CLICK, self._on_col_click)
         self._sort_col = -1

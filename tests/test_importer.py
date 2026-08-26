@@ -201,7 +201,6 @@ class TestImportComponent:
 
         assert "Downloading 3D model" in " ".join(log_messages)
         assert "STEP saved" in " ".join(log_messages)
-        assert "WRL saved" in " ".join(log_messages)
 
     def test_import_3d_model_skipped_without_overwrite(self, tmp_path, monkeypatch):
         """Test that existing 3D models are skipped without overwrite."""
@@ -241,7 +240,6 @@ class TestImportComponent:
         )
 
         assert "STEP skipped" in " ".join(log_messages)
-        assert "WRL skipped" in " ".join(log_messages)
 
     def test_import_no_3d_model(self, tmp_path, monkeypatch):
         """Test import when no 3D model is available."""

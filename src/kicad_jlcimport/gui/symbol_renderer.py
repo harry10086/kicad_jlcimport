@@ -5,12 +5,19 @@ from __future__ import annotations
 import re
 import xml.etree.ElementTree as ET
 
-import wx
+try:
+    import wx
+    _has_wx = True
+except (ImportError, ModuleNotFoundError):
+    wx = None
+    _has_wx = False
 
 try:
-    import wx.svg
-
-    _has_svg = True
+    if _has_wx:
+        import wx.svg
+        _has_svg = True
+    else:
+        _has_svg = False
 except (ImportError, ModuleNotFoundError):
     _has_svg = False
 
@@ -21,45 +28,119 @@ _CSS_RULE_RE = re.compile(
 )
 
 
+# Default EasyEDA layer colors fallback if <style> block is missing
+_DEFAULT_LAYER_COLORS: dict[str, dict[str, str]] = {
+    "1": {"stroke": "#FF0000", "fill": "#FF0000"},  # TopLayer (red)
+    "2": {"stroke": "#0000FF", "fill": "#0000FF"},  # BottomLayer (blue)
+    "3": {"stroke": "#FFCC00", "fill": "#FFCC00"},  # TopSilkLayer (yellow)
+    "4": {"stroke": "#66CC33", "fill": "#66CC33"},  # BottomSilkLayer (green)
+    "5": {"stroke": "#808080", "fill": "#808080"},  # TopPaste
+    "6": {"stroke": "#800000", "fill": "#800000"},  # BottomPaste
+    "7": {"stroke": "#800080", "fill": "#800080", "stroke-opacity": "0.7", "fill-opacity": "0.7"},  # TopSolder
+    "8": {"stroke": "#AA00FF", "fill": "#AA00FF", "stroke-opacity": "0.7", "fill-opacity": "0.7"},  # BottomSolder
+    "11": {"stroke": "#C0C0C0", "fill": "#C0C0C0"},  # Hole
+    "12": {"stroke": "#FFFFFF", "fill": "#FFFFFF"},  # Multi-Layer
+    "15": {"stroke": "#F022F0", "fill": "#F022F0"},  # TopAssembly
+    "21": {"stroke": "#999966", "fill": "#999966"},  # TopAssembly / Fab
+    "99": {"stroke": "#00CCCC", "fill": "#00CCCC", "stroke-opacity": "0.6", "fill-opacity": "0.6"},
+    "100": {"stroke": "#CC9999", "fill": "#CC9999"},
+    "101": {"stroke": "#66FFCC", "fill": "#66FFCC"},
+}
+
+
+def _parse_css_declarations(css_text: str) -> dict[str, str]:
+    """Parse 'stroke:#FF0000; fill:#FF0000' into a dictionary of properties."""
+    props: dict[str, str] = {}
+    for part in css_text.split(";"):
+        part = part.strip()
+        if ":" in part:
+            k, v = part.split(":", 1)
+            props[k.strip().lower()] = v.strip()
+    return props
+
+
 def _inline_layer_styles(svg: str) -> str:
-    """Inline EasyEDA's CSS layerid rules as style attributes.
+    """Inline EasyEDA's CSS layerid rules and cascade group layer colors down to shape elements.
 
-    nanosvg (used by wx.svg) doesn't support <style> blocks, so we
-    extract the CSS rules and apply them directly to matching elements.
+    nanosvg (used by wx.svg) doesn't support <style> blocks or group CSS inheritance,
+    so we extract the CSS rules, cascade parent layer IDs down to child shapes (like
+    copper pad polygons inside <g layerid="1">), and apply colors directly to all elements.
     """
-    rules: dict[str, str] = {}
-    for m in _CSS_RULE_RE.finditer(svg):
-        rules[m.group(1)] = m.group(2).strip().rstrip(";")
-
-    if not rules:
+    if not svg:
         return svg
 
-    # Remove the <style> block so nanosvg doesn't choke on it
-    svg = re.sub(r"<style[^>]*>.*?</style>", "", svg, flags=re.DOTALL)
+    try:
+        ET.register_namespace("", "http://www.w3.org/2000/svg")
+        ET.register_namespace("xlink", "http://www.w3.org/1999/xlink")
+        root = ET.fromstring(svg)
+    except ET.ParseError:
+        return svg
 
-    # Add inline style to elements with layerid="N"
-    def _add_style(m: re.Match) -> str:
-        tag_content = m.group(0)
-        lid_match = re.search(r'layerid="(\d+)"', tag_content)
-        if lid_match and lid_match.group(1) in rules:
-            css = rules[lid_match.group(1)]
-            # Respect fill="none" / stroke="none" attributes — the
-            # original CSS has *[fill="none"]{fill:none} rules that
-            # override layerid colours for outline-only elements.
-            if 'fill="none"' in tag_content:
-                css = re.sub(r"fill:[^;]+", "fill:none", css)
-            if 'stroke="none"' in tag_content:
-                css = re.sub(r"stroke:[^;]+", "stroke:none", css)
-            # Append to existing style or add new
-            if 'style="' in tag_content:
-                return tag_content.replace('style="', f'style="{css};', 1)
-            # Insert style before /> (self-closing) or >
-            if tag_content.endswith("/>"):
-                return tag_content[:-2] + f' style="{css}"/>'
-            return tag_content[:-1] + f' style="{css}">'
-        return tag_content
+    # 1. Extract CSS rules from <style> blocks
+    rules: dict[str, dict[str, str]] = {}
+    style_elements = list(root.iter("{http://www.w3.org/2000/svg}style")) + list(root.iter("style"))
+    for style_elem in style_elements:
+        if style_elem.text:
+            for m in _CSS_RULE_RE.finditer(style_elem.text):
+                rules[m.group(1)] = _parse_css_declarations(m.group(2))
 
-    return re.sub(r"<[^/][^>]*layerid=[^>]*>", _add_style, svg)
+    if not rules and not any(elem.get("layerid") for elem in root.iter()):
+        return svg
+
+    # 2. Walk the tree, inheriting parent layerid and inlining styles
+    def _process_element(elem, parent_lid=None):
+        lid = elem.get("layerid") or parent_lid
+        tag = elem.tag.split("}")[-1] if "}" in elem.tag else elem.tag
+
+        if elem.get("c_padhole") == "1":
+            try:
+                r = float(elem.get("r", "0"))
+            except ValueError:
+                r = 0.0
+            if r > 0:
+                elem.set("fill", "#151515")
+                elem.set("stroke", "#C0C0C0")
+                elem.set("stroke-width", "0.2")
+                elem.set("style", "fill:#151515;stroke:#C0C0C0;stroke-width:0.2")
+            else:
+                elem.set("fill", "none")
+                elem.set("stroke", "none")
+                elem.set("style", "fill:none;stroke:none")
+        elif lid and (lid in rules or lid in _DEFAULT_LAYER_COLORS):
+            layer_style = dict(rules.get(lid, _DEFAULT_LAYER_COLORS.get(lid, {})))
+
+            if elem.get("fill") == "none":
+                layer_style["fill"] = "none"
+            if elem.get("stroke") == "none":
+                layer_style["stroke"] = "none"
+
+            # Outlines (lines / polylines without explicit fill) default to fill="none"
+            if tag in ("line", "polyline") and "fill" not in elem.attrib:
+                layer_style["fill"] = "none"
+
+            # Set direct attributes for fallback renderer and nanosvg
+            for prop, val in layer_style.items():
+                if prop in ("fill", "stroke", "stroke-width", "stroke-opacity", "fill-opacity", "opacity"):
+                    elem.set(prop, val)
+
+            style_str = ";".join(f"{k}:{v}" for k, v in layer_style.items())
+            if "style" in elem.attrib:
+                elem.set("style", f"{elem.attrib['style']};{style_str}")
+            else:
+                elem.set("style", style_str)
+
+        for child in elem:
+            _process_element(child, lid)
+
+    _process_element(root)
+
+    # 3. Remove <style> blocks so nanosvg doesn't choke on them
+    for style_elem in style_elements:
+        for parent in root.iter():
+            if style_elem in list(parent):
+                parent.remove(style_elem)
+
+    return ET.tostring(root, encoding="utf-8").decode("utf-8")
 
 
 def has_svg_support() -> bool:
@@ -73,17 +154,20 @@ def render_svg_bitmap(svg_string: str, size: int = 160) -> wx.Bitmap | None:
     Uses wx.svg if available, otherwise falls back to a custom DC-based
     renderer that handles EasyEDA's SVG subset.
     """
+    if not svg_string:
+        return None
+
+    processed = _inline_layer_styles(svg_string)
     if _has_svg:
-        processed = _inline_layer_styles(svg_string)
         try:
             img = wx.svg.SVGimage.CreateFromBytes(processed.encode("utf-8"))
         except Exception:
-            return _render_svg_fallback(svg_string, size)
+            return _render_svg_fallback(processed, size)
         if img.width <= 0 or img.height <= 0:
-            return _render_svg_fallback(svg_string, size)
+            return _render_svg_fallback(processed, size)
         return img.ConvertToScaledBitmap(wx.Size(size, size))
 
-    return _render_svg_fallback(svg_string, size)
+    return _render_svg_fallback(processed, size)
 
 
 # ---------------------------------------------------------------------------

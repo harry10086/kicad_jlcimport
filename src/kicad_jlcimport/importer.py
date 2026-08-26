@@ -248,7 +248,7 @@ def import_component(
     metadata.pop("__footprint_candidate_ref", None)
     metadata.pop("__reuse_existing_footprint", None)
     metadata.pop("__manually_chosen_footprint", None)
-    model_format = metadata.pop("__model_format", 2)
+    model_format = metadata.pop("__model_format", 1)
     # Apply user-edited footprint / 3D-model name overrides (EasyEDA import only).
     # Check for empty strings BEFORE sanitize_name — sanitize_name("") returns
     # "unnamed" which is truthy, so the `or name` fallback would never trigger.
@@ -463,7 +463,7 @@ def _export_only(
     metadata=None,
     fp_name=None,
     model_name=None,
-    model_format=0,
+    model_format=1,
     reuse_candidate_ref=None,
 ):
     """Write raw .kicad_mod, .kicad_sym, and 3D models to a flat directory."""
@@ -605,7 +605,7 @@ def _import_to_library(
     footprint_ref="",
     fp_name=None,
     model_name=None,
-    model_format=0,
+    model_format=1,
     reuse_candidate_ref=None,
 ):
     """Import into KiCad library structure with lib-table updates.

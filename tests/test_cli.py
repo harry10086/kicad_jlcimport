@@ -177,7 +177,6 @@ def test_cli_import_project_skips_existing_3d_models_without_overwrite(tmp_path,
     assert calls["wrl"] == 2
     assert "Skipped:" in out
     assert ".step" in out
-    assert ".wrl" in out
 
 
 def test_cli_import_with_kicad_v8(tmp_path, monkeypatch, capsys):
