@@ -63,7 +63,7 @@ def _write_json(path: str, doc: Dict) -> None:
         handle.write(_json_bytes(doc))
 
 
-def _iter_source_files(src_dir: str) -> Iterable[Tuple[str, str]]:
+def _iter_source_files(src_dir: str, prefix: str = "plugins") -> Iterable[Tuple[str, str]]:
     for dirpath, dirnames, filenames in os.walk(src_dir):
         dirnames[:] = [d for d in dirnames if d != "__pycache__"]
         for filename in filenames:
@@ -71,20 +71,49 @@ def _iter_source_files(src_dir: str) -> Iterable[Tuple[str, str]]:
                 continue
             full_path = os.path.join(dirpath, filename)
             rel_path = os.path.relpath(full_path, src_dir)
-            yield full_path, os.path.join("plugins", rel_path)
+            if rel_path == "icon.png":
+                continue
+            yield full_path, os.path.join(prefix, rel_path)
 
 
-def _kicad_3rdparty_plugins() -> str:
-    """Return the KiCad 3rdparty plugins directory for the current platform.
+def _build_ipc_plugin_json(metadata_doc: Dict) -> bytes:
+    """Build KiCad 9/10/11 IPC plugin.json manifest."""
+    manifest = {
+        "$schema": "https://go.kicad.org/api/schemas/v1",
+        "identifier": metadata_doc.get("identifier", "com.github.jvanderberg.kicad-jlcimport"),
+        "name": metadata_doc.get("name", "JLCImport"),
+        "description": metadata_doc.get("description", "Import components from JLCPCB/SZLCSC"),
+        "runtime": {
+            "type": "python",
+            "min_version": "3.10",
+        },
+        "actions": [
+            {
+                "identifier": "import",
+                "name": "JLCImport",
+                "description": "Import components from JLCPCB / 立创商城",
+                "scopes": ["pcb", "schematic"],
+                "entrypoint": "ipc_entry.py",
+                "show-button": True,
+                "icons-light": ["icon.png"],
+                "icons-dark": ["icon.png"],
+            }
+        ],
+    }
+    return _json_bytes(manifest)
 
-    Reuses the canonical path discovery from the main package (available when
-    the venv is active).  Only called by ``--install`` / ``--print-install-dir``
-    which are local-dev operations.
-    """
+
+# KiCad's bundled Python already provides wxPython; keep requirements lightweight
+# so PCM virtual-env creation does not time out downloading large binary wheels.
+_IPC_REQUIREMENTS_TXT = b"kicad-python>=0.8.0\n"
+
+
+def _kicad_3rdparty_plugins(kicad_ver: Optional[str] = None) -> str:
+    """Return the KiCad 3rdparty plugins directory for the current platform."""
     from kicad_jlcimport.kicad.library import _detect_kicad_version, _kicad_data_base
 
     base = _kicad_data_base()
-    ver = _detect_kicad_version()
+    ver = kicad_ver or _detect_kicad_version()
     return os.path.join(base, ver, "3rdparty", "plugins", "com_github_jvanderberg_kicad-jlcimport")
 
 
@@ -97,32 +126,85 @@ def _release_metadata(template: Dict, version: str) -> Dict:
     return metadata_doc
 
 
-def _build_pcm_zip(zip_path: str, metadata_path: str, metadata_doc: Dict = None) -> int:
+def _get_pcm_icon_data() -> bytes:
+    """Return 64x64 PNG bytes for KiCad PCM metadata icon.
+
+    KiCad Plugin and Content Manager specifies resources/icon.png to be 64x64.
+    If resources/icon_64.png exists, it is used directly.
+    Otherwise, if PIL is available, resources/icon.png is resized to 64x64.
+    """
+    icon_64_path = os.path.join(RESOURCES_DIR, "icon_64.png")
+    if os.path.isfile(icon_64_path):
+        with open(icon_64_path, "rb") as handle:
+            return handle.read()
+
+    icon_path = os.path.join(RESOURCES_DIR, "icon.png")
+    if not os.path.isfile(icon_path):
+        return b""
+
+    try:
+        import io
+
+        from PIL import Image
+        img = Image.open(icon_path)
+        if img.size != (64, 64):
+            img_resized = img.resize((64, 64), Image.Resampling.LANCZOS)
+            buf = io.BytesIO()
+            img_resized.save(buf, format="PNG")
+            return buf.getvalue()
+    except Exception:
+        pass
+
+    with open(icon_path, "rb") as handle:
+        return handle.read()
+
+
+def _build_pcm_zip(
+    zip_path: str, metadata_path: str, metadata_doc: Dict = None, runtime: str = "swig"
+) -> int:
     os.makedirs(os.path.dirname(zip_path), exist_ok=True)
     install_size = 0
 
-    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-        if metadata_doc is None:
-            zf.write(metadata_path, "metadata.json")
-            install_size += os.path.getsize(metadata_path)
-        else:
-            metadata_bytes = _json_bytes(metadata_doc)
-            zf.writestr("metadata.json", metadata_bytes)
-            install_size += len(metadata_bytes)
+    effective_meta = copy.deepcopy(metadata_doc if metadata_doc is not None else _read_metadata(metadata_path))
+    if runtime == "ipc":
+        effective_meta["versions"][0]["runtime"] = "ipc"
+        effective_meta["versions"][0]["kicad_version"] = "9.0"
 
-        icon_path = os.path.join(RESOURCES_DIR, "icon.png")
-        if os.path.isfile(icon_path):
-            zf.write(icon_path, "resources/icon.png")
-            install_size += os.path.getsize(icon_path)
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+        metadata_bytes = _json_bytes(effective_meta)
+        zf.writestr("metadata.json", metadata_bytes)
+        install_size += len(metadata_bytes)
+
+        pcm_icon_bytes = _get_pcm_icon_data()
+        if pcm_icon_bytes:
+            zf.writestr("resources/icon.png", pcm_icon_bytes)
+            install_size += len(pcm_icon_bytes)
 
         toolbar_icon_path = os.path.join(RESOURCES_DIR, "icon_toolbar.png")
         if os.path.isfile(toolbar_icon_path):
             zf.write(toolbar_icon_path, "plugins/icon.png")
             install_size += os.path.getsize(toolbar_icon_path)
 
-        for full_path, archive_path in _iter_source_files(SRC_DIR):
-            zf.write(full_path, archive_path)
-            install_size += os.path.getsize(full_path)
+        if runtime == "ipc":
+            plugin_json_bytes = _build_ipc_plugin_json(effective_meta)
+            zf.writestr("plugins/plugin.json", plugin_json_bytes)
+            install_size += len(plugin_json_bytes)
+
+            zf.writestr("plugins/requirements.txt", _IPC_REQUIREMENTS_TXT)
+            install_size += len(_IPC_REQUIREMENTS_TXT)
+
+            ipc_entry_path = os.path.join(SRC_DIR, "ipc_entry.py")
+            if os.path.isfile(ipc_entry_path):
+                zf.write(ipc_entry_path, "plugins/ipc_entry.py")
+                install_size += os.path.getsize(ipc_entry_path)
+
+            for full_path, archive_path in _iter_source_files(SRC_DIR, prefix=os.path.join("plugins", "kicad_jlcimport")):
+                zf.write(full_path, archive_path)
+                install_size += os.path.getsize(full_path)
+        else:
+            for full_path, archive_path in _iter_source_files(SRC_DIR):
+                zf.write(full_path, archive_path)
+                install_size += os.path.getsize(full_path)
 
     return install_size
 
@@ -150,12 +232,12 @@ def _build_packages_json(
 
 def _build_resources_zip(resources_zip_path: str, package_identifier: str) -> bool:
     os.makedirs(os.path.dirname(resources_zip_path), exist_ok=True)
-    icon_path = os.path.join(RESOURCES_DIR, "icon.png")
-    if not os.path.isfile(icon_path):
+    pcm_icon_bytes = _get_pcm_icon_data()
+    if not pcm_icon_bytes:
         return False
 
     with zipfile.ZipFile(resources_zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-        zf.write(icon_path, os.path.join(package_identifier, "icon.png"))
+        zf.writestr(os.path.join(package_identifier, "icon.png"), pcm_icon_bytes)
 
     return True
 
@@ -190,15 +272,23 @@ def _build_repository_json(
     return repository_doc
 
 
-def _install(zip_path: str) -> str:
-    """Extract the PCM ZIP into KiCad's 3rdparty plugins directory."""
-    dest = _kicad_3rdparty_plugins()
+def _install(zip_path: str, kicad_ver: Optional[str] = None) -> str:
+    """Extract the PCM ZIP's ``plugins/`` payload into KiCad's 3rdparty plugins directory."""
+    dest = _kicad_3rdparty_plugins(kicad_ver)
     if os.path.isdir(dest):
         shutil.rmtree(dest)
     os.makedirs(dest, exist_ok=True)
 
     with zipfile.ZipFile(zip_path, "r") as zf:
-        zf.extractall(dest)
+        for member in zf.infolist():
+            name = member.filename.replace("\\", "/")
+            if not name.startswith("plugins/") or name.endswith("/"):
+                continue
+            rel = name[len("plugins/") :]
+            target = os.path.join(dest, rel)
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with zf.open(member, "r") as src, open(target, "wb") as dst:
+                shutil.copyfileobj(src, dst)
     return dest
 
 
@@ -213,6 +303,17 @@ def main() -> None:
     parser.add_argument("--zip-name", default=None, help="Override generated ZIP filename")
     parser.add_argument("--output-dir", default=DIST_DIR, help="Directory for generated assets")
     parser.add_argument("--metadata", default=METADATA_PATH, help="Path to metadata.json template")
+    parser.add_argument(
+        "--runtime",
+        choices=["swig", "ipc"],
+        default="swig",
+        help="Plugin runtime: 'swig' for KiCad 8/9/10 ActionPlugin, 'ipc' for KiCad 9/10/11+ IPC API",
+    )
+    parser.add_argument(
+        "--kicad-ver",
+        default=None,
+        help="Target KiCad version directory for --install (e.g. 10.0, 11.0; default: auto-detect)",
+    )
     parser.add_argument("--install", action="store_true", help="Install generated ZIP into KiCad's 3rdparty dir")
     parser.add_argument(
         "--print-install-dir", action="store_true", help="Print KiCad plugin install directory and exit"
@@ -231,16 +332,18 @@ def main() -> None:
     if args.zip_name:
         zip_name = args.zip_name
     elif tag:
-        zip_name = f"JLCImport-{tag}.zip"
+        suffix = "-ipc" if args.runtime == "ipc" else ""
+        zip_name = f"JLCImport{suffix}-{tag}.zip"
     else:
-        zip_name = "JLCImport-dev.zip"
+        zip_name = "JLCImport-ipc-dev.zip" if args.runtime == "ipc" else "JLCImport-dev.zip"
     zip_path = os.path.join(args.output_dir, zip_name)
 
-    metadata_for_zip = None
-    if version != default_version:
-        metadata_for_zip = _release_metadata(template_metadata, version)
-    release_metadata = metadata_for_zip or template_metadata
-    install_size = _build_pcm_zip(zip_path, args.metadata, metadata_for_zip)
+    metadata_for_zip = _release_metadata(template_metadata, version) if version != default_version else copy.deepcopy(template_metadata)
+    if args.runtime == "ipc":
+        metadata_for_zip["versions"][0]["runtime"] = "ipc"
+        metadata_for_zip["versions"][0]["kicad_version"] = "9.0"
+    release_metadata = metadata_for_zip
+    install_size = _build_pcm_zip(zip_path, args.metadata, metadata_for_zip, runtime=args.runtime)
     zip_size = os.path.getsize(zip_path)
     zip_sha256 = _sha256_file(zip_path)
 
@@ -309,7 +412,7 @@ def main() -> None:
     print(f"Packages URL in repository.json: {packages_url}")
 
     if args.install:
-        dest = _install(zip_path)
+        dest = _install(zip_path, kicad_ver=args.kicad_ver)
         print(f"Installed to: {dest}")
         print("Restart KiCad to load the updated plugin.")
 

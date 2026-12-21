@@ -3,13 +3,13 @@
 import gzip
 import json
 import logging
-import math
 import os
 import re
 import shutil
 import socket
 import subprocess
 import sys
+import urllib.parse
 import urllib.request
 import warnings
 from typing import Any, Dict, List, Optional
@@ -102,50 +102,121 @@ socket.getaddrinfo = _cached_getaddrinfo
 
 _CACERTS_PEM = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cacerts.pem")
 
+# Only the KiCad plugin loads the bundled cacerts.pem. KiCad's bundled Python
+# can't see the OS certificate store, so it needs its own roots. Everywhere
+# else (pip-installed CLI/GUI, the PyInstaller binaries) the OS store is used.
+_USE_BUNDLED_CACERTS = False
+
+
+def _bundled_ssl_context():
+    """Context trusting only the bundled endpoint-specific root CAs."""
+    import ssl
+
+    if not os.path.isfile(_CACERTS_PEM):
+        return None
+    try:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.load_verify_locations(cafile=_CACERTS_PEM)
+    except Exception:
+        logger.debug("TLS: cacerts.pem exists but failed to load", exc_info=True)
+        return None
+    logger.debug("TLS: using bundled cacerts.pem")
+    return ctx
+
+
+def _truststore_ssl_context():
+    """Context that verifies through the OS trust store via truststore."""
+    import ssl
+
+    try:
+        import truststore
+    except ImportError:
+        return None
+    try:
+        ctx = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    except Exception:
+        logger.debug("TLS: truststore available but failed to load", exc_info=True)
+        return None
+    logger.debug("TLS: using OS trust store via truststore")
+    return ctx
+
+
+def _populated_system_ssl_context():
+    """System store context, but only when OpenSSL actually found CA certs."""
+    import ssl
+
+    try:
+        ctx = ssl.create_default_context()
+    except Exception:
+        logger.debug("TLS: system certificate store unavailable", exc_info=True)
+        return None
+    if ctx.cert_store_stats().get("x509_ca", 0) == 0:
+        logger.debug("TLS: system certificate store has no CA certificates loaded")
+        return None
+    logger.debug("TLS: using system certificate store")
+    return ctx
+
+
+def _certifi_ssl_context():
+    """Context trusting certifi's Mozilla CA bundle, if certifi is installed."""
+    import ssl
+
+    try:
+        import certifi
+    except ImportError:
+        return None
+    try:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.load_verify_locations(cafile=certifi.where())
+    except Exception:
+        logger.debug("TLS: certifi available but failed to load", exc_info=True)
+        return None
+    logger.debug("TLS: using certifi CA bundle")
+    return ctx
+
+
+def _system_ssl_context():
+    """System store context, even if OpenSSL found no CA certs up front."""
+    import ssl
+
+    try:
+        ctx = ssl.create_default_context()
+    except Exception:
+        logger.debug("TLS: system certificate store unavailable", exc_info=True)
+        return None
+    logger.debug("TLS: using system certificate store")
+    return ctx
+
 
 def _make_ssl_context():
     """Create a verified SSL context from the best available CA source.
 
-    Tries in order:
-    1. Bundled cacerts.pem (endpoint-specific root CAs, works everywhere)
-    2. certifi package (Mozilla's CA bundle)
-    3. System certificate store (may be incomplete in KiCad's bundled Python)
+    Inside KiCad (after ``use_bundled_cacerts()``):
+    1. Bundled cacerts.pem
+    2. certifi
+    3. System certificate store
+
+    Everywhere else:
+    1. OS trust store via truststore, if installed
+    2. System certificate store, if OpenSSL found CA certificates
+    3. certifi
+    4. System certificate store, unconditionally
 
     Returns None only if no certificate source is usable.
     """
-    import ssl
-
-    # 1. Bundled endpoint-specific CAs — preferred, works in KiCad's Python
-    if os.path.isfile(_CACERTS_PEM):
-        try:
-            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-            ctx.load_verify_locations(cafile=_CACERTS_PEM)
-            logger.debug("TLS: using bundled cacerts.pem")
+    if _USE_BUNDLED_CACERTS:
+        sources = (_bundled_ssl_context, _certifi_ssl_context, _system_ssl_context)
+    else:
+        sources = (
+            _truststore_ssl_context,
+            _populated_system_ssl_context,
+            _certifi_ssl_context,
+            _system_ssl_context,
+        )
+    for source in sources:
+        ctx = source()
+        if ctx is not None:
             return ctx
-        except Exception:
-            logger.debug("TLS: cacerts.pem exists but failed to load", exc_info=True)
-
-    # 2. certifi — good cross-platform fallback
-    try:
-        import certifi
-
-        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        ctx.load_verify_locations(cafile=certifi.where())
-        logger.debug("TLS: using certifi CA bundle")
-        return ctx
-    except ImportError:
-        pass
-    except Exception:
-        logger.debug("TLS: certifi available but failed to load", exc_info=True)
-
-    # 3. System certificate store
-    try:
-        ctx = ssl.create_default_context()
-        logger.debug("TLS: using system certificate store")
-        return ctx
-    except Exception:
-        logger.debug("TLS: system certificate store unavailable", exc_info=True)
-
     return None
 
 
@@ -175,6 +246,19 @@ def _get_ssl_ctx():
             _SSL_CTX = _make_ssl_context()
         _SSL_CTX_INITIALIZED = True
     return _SSL_CTX
+
+
+def use_bundled_cacerts() -> None:
+    """Verify TLS against the bundled cacerts.pem instead of the OS store.
+
+    Called by the KiCad plugin at load time, because KiCad's bundled Python
+    can't read the OS certificate store. The CLI and standalone GUI never call
+    it.
+    """
+    global _USE_BUNDLED_CACERTS, _SSL_CTX, _SSL_CTX_INITIALIZED
+    _USE_BUNDLED_CACERTS = True
+    _SSL_CTX = None
+    _SSL_CTX_INITIALIZED = False
 
 
 # ---------------------------------------------------------------------------
@@ -475,6 +559,7 @@ def search_components(
                 "name": item.get("componentName", ""),
                 "model": item.get("componentModelEn", ""),
                 "brand": item.get("componentBrandEn", ""),
+                "manufacturer": item.get("componentBrandEn", ""),
                 "package": item.get("componentSpecificationEn", ""),
                 "category": item.get("componentTypeEn", ""),
                 "stock": item.get("stockCount", 0),
@@ -489,29 +574,94 @@ def search_components(
     return {"total": total, "results": results}
 
 
-SZLCSC_SEARCH_API = "https://so.szlcsc.com/query/product"
+LCEDA_SEARCH_API = "https://lceda.cn/api/eda/product/search"
+PRO_LCEDA_SEARCH_BY_CODES_API = "https://pro.lceda.cn/api/v2/devices/searchByCodes"
+SZLCSC_SEARCH_API = LCEDA_SEARCH_API
 SZLCSC_ATTA_BASE = "https://atta.szlcsc.com"
 
-_SMT_LABEL_MAP = {
-    "SMT基础库": "Basic",
-    "SMT扩展库": "Extended",
-}
+
+def _parse_cn_stock(raw_stock: Any) -> int:
+    """Safely parse stockNumber (string or int) from LCEDA search results."""
+    if raw_stock is None:
+        return 0
+    try:
+        return int(raw_stock)
+    except (ValueError, TypeError):
+        return 0
 
 
-def _extract_cn_datasheet(pv: dict) -> str:
-    """Extract datasheet PDF URL from SZLCSC fileTypeVOList."""
-    for ft in pv.get("fileTypeVOList") or []:
-        if ft.get("fileType") == "pdf_property":
-            details = ft.get("detailVOList") or []
-            if details:
-                rel = details[0].get("fileUrl", "")
-                if rel and rel.startswith("/"):
-                    return f"{SZLCSC_ATTA_BASE}{rel}"
+def _extract_cn_image(raw_image: Optional[str]) -> str:
+    """Extract the first product image URL from LCEDA '<$>' delimited image string."""
+    if not raw_image:
+        return ""
+    for part in raw_image.split("<$>"):
+        url = part.strip()
+        if url:
+            return url
     return ""
+
+
+def _extract_cn_datasheet(pdf_url: Optional[str]) -> str:
+    """Resolve datasheet PDF URL from LCEDA pdfFileUrl field."""
+    if not pdf_url:
+        return ""
+    if pdf_url.startswith(("http://", "https://")):
+        return pdf_url
+    if pdf_url.startswith("/"):
+        return f"{SZLCSC_ATTA_BASE}{pdf_url}"
+    return ""
+
+
+def _fetch_cn_part_types(codes: List[str]) -> Dict[str, str]:
+    """Batch-lookup Basic/Extended SMT library class via pro.lceda.cn.
+
+    Best-effort helper: returns a mapping of ``{lcsc_code: "Basic" | "Extended"}``
+    and falls back to an empty dict on any network or parse failure so the main
+    search is never blocked.
+    """
+    if not codes:
+        return {}
+
+    data = json.dumps({"codes": codes}).encode("utf-8")
+    req = urllib.request.Request(
+        PRO_LCEDA_SEARCH_BY_CODES_API,
+        data=data,
+        headers={
+            **_HEADERS,
+            "Content-Type": "application/json",
+            "Origin": "https://pro.lceda.cn",
+            "Referer": "https://pro.lceda.cn/",
+        },
+    )
+    try:
+        with _urlopen(req, timeout=8) as resp:
+            raw_bytes = resp.read()
+            if raw_bytes[:2] == b"\x1f\x8b":
+                raw_bytes = gzip.decompress(raw_bytes)
+            raw = json.loads(raw_bytes.decode("utf-8"))
+    except (APIError, urllib.error.HTTPError, urllib.error.URLError, OSError, ValueError) as e:
+        logger.debug("Batch SMT part type lookup failed (non-fatal): %s", e)
+        return {}
+
+    part_types: Dict[str, str] = {}
+    for item in raw.get("result") or []:
+        if not isinstance(item, dict):
+            continue
+        attrs = item.get("attributes") or {}
+        code = attrs.get("Supplier Part") or item.get("product_code") or ""
+        if not code:
+            continue
+        part_class = str(attrs.get("JLCPCB Part Class") or "")
+        part_types[code] = "Basic" if "basic" in part_class.lower() else "Extended"
+    return part_types
 
 
 def search_components_cn(keyword: str, page: int = 1, page_size: int = 50) -> Dict[str, Any]:
     """Search the domestic Chinese SZLCSC (立创商城) parts library.
+
+    Uses the public LCEDA product search endpoint (``lceda.cn``) for live
+    pricing, stock, images, and datasheets, then enriches Basic/Extended SMT
+    part classification in a single batch call via ``pro.lceda.cn``.
 
     Uses the same return format as :func:`search_components` so callers can
     swap between international and Chinese endpoints transparently.
@@ -519,90 +669,77 @@ def search_components_cn(keyword: str, page: int = 1, page_size: int = 50) -> Di
     Args:
         keyword: Search term.
         page: Logical page number (1-based).
-        page_size: Desired number of results.
+        page_size: Desired number of results (1..100).
 
     Returns dict with 'total' and 'results' list (same schema as
     :func:`search_components`).
     """
-    # CN API returns max 30 items per request; cap total to avoid excessive
-    # sequential calls (e.g. page_size=500 would need 17 round-trips).
-    page_size = min(page_size, 100)
-    max_apipage = 30
-    pages_needed = math.ceil(page_size / max_apipage)
-    start_page = (page - 1) * pages_needed + 1
-
-    all_items: list = []
-    total = 0
-
-    for i in range(pages_needed):
-        current_p = start_page + i
-        req_data = {
-            "currentPage": current_p,
-            "pageSize": max_apipage,
+    page_size = max(1, min(page_size, 100))
+    body = urllib.parse.urlencode(
+        {
             "keyword": keyword,
-            "sortNumber": 0,
-            "spotFilter": 1,
-            "discountFilter": 1,
-            "hasDataFile": False,
+            "currPage": page,
+            "pageSize": page_size,
         }
-        data = json.dumps(req_data).encode()
-        req = urllib.request.Request(
-            SZLCSC_SEARCH_API,
-            data=data,
-            headers={
-                **_HEADERS,
-                "Content-Type": "application/json",
-                "Origin": "https://so.szlcsc.com",
-                "Referer": "https://so.szlcsc.com/global.html",
-            },
-        )
-        try:
-            with _urlopen(req, timeout=15) as resp:
-                raw_bytes = resp.read()
-                if raw_bytes[:2] == b"\x1f\x8b":
-                    raw_bytes = gzip.decompress(raw_bytes)
-                raw = json.loads(raw_bytes.decode("utf-8"))
-        except APIError:
-            raise
-        except (urllib.error.HTTPError, urllib.error.URLError) as e:
-            raise APIError(f"Search failed: {e}") from e
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        LCEDA_SEARCH_API,
+        data=body,
+        headers={
+            **_HEADERS,
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Origin": "https://lceda.cn",
+            "Referer": "https://lceda.cn/",
+        },
+    )
+    try:
+        with _urlopen(req, timeout=15) as resp:
+            raw_bytes = resp.read()
+            if raw_bytes[:2] == b"\x1f\x8b":
+                raw_bytes = gzip.decompress(raw_bytes)
+            raw = json.loads(raw_bytes.decode("utf-8"))
+    except APIError:
+        raise
+    except (urllib.error.HTTPError, urllib.error.URLError) as e:
+        raise APIError(f"Search failed: {e}") from e
+    except ValueError as e:
+        raise APIError(f"Invalid JSON in CN search response: {e}") from e
 
-        search_result = raw.get("result", {}).get("searchResult", {})
-        total = search_result.get("totalCount", 0)
-        items = search_result.get("productRecordList") or []
+    if raw.get("code") not in (None, 200) or raw.get("ok") is False:
+        msg = raw.get("msg") or f"code {raw.get('code')}"
+        raise APIError(f"Search failed: {msg}")
 
-        all_items.extend(items)
-        if len(items) < max_apipage:
-            break  # no more pages
+    search_result = raw.get("result") or {}
+    total = search_result.get("total") or 0
+    items = search_result.get("productList") or []
+
+    codes = [item.get("code", "") for item in items if item.get("code")]
+    part_types = _fetch_cn_part_types(codes)
 
     results = []
-    for item in all_items[:page_size]:
-        pv = item.get("productVO", {})
-        # Price: first entry from productPriceList
-        price_list = pv.get("productPriceList") or []
-        unit_price = price_list[0].get("productPrice") if price_list else None
+    for item in items[:page_size]:
+        price_list = item.get("priceList") or []
+        unit_price = price_list[0].get("price") if price_list else None
 
-        # Map Chinese SMT labels to Basic/Extended
-        smt_label = pv.get("smtLabel", "")
-        part_type = _SMT_LABEL_MAP.get(smt_label, "Extended")
-
-        product_id = pv.get("productId", "")
+        lcsc_code = item.get("code") or ""
+        product_id = item.get("id") or ""
         results.append(
             {
-                "lcsc": pv.get("productCode", ""),
-                "name": pv.get("productName", ""),
-                "model": pv.get("productModel", ""),
-                "brand": pv.get("productGradePlateName", ""),
-                "package": pv.get("encapsulationModel", ""),
-                "category": pv.get("productType", ""),
-                "stock": pv.get("stockNumber", 0),
-                "type": part_type,
+                "lcsc": lcsc_code,
+                "name": item.get("name") or "",
+                "model": item.get("model") or "",
+                "brand": item.get("brandName") or "",
+                "manufacturer": item.get("brandName") or "",
+                "package": item.get("standard") or "",
+                "category": item.get("catalogName") or "",
+                "stock": _parse_cn_stock(item.get("stockNumber")),
+                "type": part_types.get(lcsc_code, "Extended"),
                 "price": unit_price,
                 "currency": "¥",
-                "description": pv.get("productName", ""),
+                "description": item.get("name") or "",
                 "url": f"https://item.szlcsc.com/{product_id}.html" if product_id else "",
-                "datasheet": _extract_cn_datasheet(pv),
-                "image_url": pv.get("bigImageUrl", ""),
+                "datasheet": _extract_cn_datasheet(item.get("pdfFileUrl")),
+                "image_url": _extract_cn_image(item.get("image")),
             }
         )
 
@@ -642,10 +779,7 @@ def _is_allowed_image_host(hostname: Optional[str]) -> bool:
     if not hostname:
         return False
     host = hostname.lower()
-    return any(
-        host == domain or host.endswith("." + domain)
-        for domain in ("szlcsc.com", "lcsc.com", "jlcpcb.com")
-    )
+    return any(host == domain or host.endswith("." + domain) for domain in ("szlcsc.com", "lcsc.com", "jlcpcb.com"))
 
 
 def fetch_product_image(lcsc_url: str, direct_image_url: str = "") -> Optional[bytes]:
@@ -666,7 +800,11 @@ def fetch_product_image(lcsc_url: str, direct_image_url: str = "") -> Optional[b
 
     # Check if lcsc_url itself is a direct image URL
     url_lower = lcsc_url.split("?")[0].lower()
-    if url_lower.endswith((".jpg", ".jpeg", ".png", ".webp")) or "/upload/public/product/" in url_lower or "/images/lcsc/" in url_lower:
+    if (
+        url_lower.endswith((".jpg", ".jpeg", ".png", ".webp"))
+        or "/upload/public/product/" in url_lower
+        or "/images/lcsc/" in url_lower
+    ):
         return _fetch_direct_image(lcsc_url)
 
     # Scrape HTML page if lcsc_url is a web page URL (e.g. item.szlcsc.com or lcsc.com)

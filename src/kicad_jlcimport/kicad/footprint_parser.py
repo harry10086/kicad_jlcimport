@@ -261,5 +261,3 @@ def _parse_kicad_mod(path: str, project_dir: str = "", kicad_version: int = DEFA
         result["model"] = (raw_path, exists)
 
     return result
-
-

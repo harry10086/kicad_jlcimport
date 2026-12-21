@@ -2,17 +2,23 @@
 
 try:
     import pcbnew  # noqa: F401
+    import wx
 except ImportError:
-    pass  # pcbnew not available (running outside KiCad)
+    pass  # pcbnew or wx not available (running outside KiCad)
 else:
-    try:
+    # Only register action plugin when running inside an active KiCad GUI app
+    if wx.GetApp() is not None:
         try:
-            from .plugin import JLCImportPlugin
-        except (ImportError, ValueError):
-            from plugin import JLCImportPlugin
+            try:
+                from .easyeda.api import use_bundled_cacerts
+                from .plugin import JLCImportPlugin
+            except (ImportError, ValueError):
+                from easyeda.api import use_bundled_cacerts
+                from plugin import JLCImportPlugin
 
-        JLCImportPlugin().register()
-    except Exception:
-        import traceback
+            use_bundled_cacerts()
+            JLCImportPlugin().register()
+        except Exception:
+            import traceback
 
-        traceback.print_exc()
+            traceback.print_exc()

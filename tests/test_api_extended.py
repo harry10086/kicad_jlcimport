@@ -22,7 +22,7 @@ class TestMakeSslContext:
         assert ctx.verify_mode == ssl.CERT_REQUIRED
 
     def test_prefers_bundled_cacerts(self, monkeypatch, tmp_path):
-        """When cacerts.pem exists and is valid, it should be used."""
+        """When inside KiCad (use_bundled_cacerts) and cacerts.pem is valid, it should be used."""
         import os
 
         # Use the project's own cacerts.pem as a known-good CA bundle
@@ -32,6 +32,7 @@ class TestMakeSslContext:
         pem = tmp_path / "cacerts.pem"
         pem.write_text(open(project_pem).read())
         monkeypatch.setattr(api, "_CACERTS_PEM", str(pem))
+        monkeypatch.setattr(api, "_USE_BUNDLED_CACERTS", True)
 
         ctx = api._make_ssl_context()
         assert ctx is not None
@@ -288,6 +289,136 @@ class TestSearchComponents:
             result = api.search_components("nonexistent")
             assert result["total"] == 0
             assert result["results"] == []
+
+
+class TestSearchComponentsCn:
+    """Tests for search_components_cn (lceda.cn + pro.lceda.cn hybrid)."""
+
+    def _make_resp(self, payload: dict) -> MagicMock:
+        mock_response = MagicMock()
+        mock_response.__enter__ = MagicMock(return_value=mock_response)
+        mock_response.__exit__ = MagicMock(return_value=False)
+        mock_response.read.return_value = json.dumps(payload).encode("utf-8")
+        return mock_response
+
+    def test_search_components_cn_success_with_batch_types(self):
+        lceda_payload = {
+            "code": 200,
+            "msg": None,
+            "ok": True,
+            "result": {
+                "total": 2,
+                "productList": [
+                    {
+                        "id": 26547,
+                        "code": "C25804",
+                        "name": "厚膜电阻 10kΩ ±1% 100mW",
+                        "model": "0603WAF1002T5E",
+                        "brandName": "UNI-ROYAL(厚声)",
+                        "standard": "0603",
+                        "catalogName": "贴片电阻",
+                        "stockNumber": "58734",
+                        "priceList": [{"startNumber": 100, "price": 0.0101}],
+                        "image": "https://alimg.szlcsc.com/a.jpg<$>https://alimg.szlcsc.com/b.jpg",
+                        "pdfFileUrl": "/upload/public/pdf/source/test.pdf",
+                    },
+                    {
+                        "id": 9243,
+                        "code": "C8734",
+                        "name": "主流增强型ARM Cortex-M3 MCU",
+                        "model": "STM32F103C8T6",
+                        "brandName": "ST(意法半导体)",
+                        "standard": "LQFP-48(7x7)",
+                        "catalogName": "单片机(MCU/MPU/SOC)",
+                        "stockNumber": 52108,
+                        "priceList": [{"startNumber": 1, "price": 8.85}],
+                        "image": "",
+                        "pdfFileUrl": "https://atta.szlcsc.com/full.pdf",
+                    },
+                ],
+            },
+        }
+        pro_payload = {
+            "success": True,
+            "code": 0,
+            "result": [
+                {"attributes": {"Supplier Part": "C25804", "JLCPCB Part Class": "Basic Part"}},
+                {"attributes": {"Supplier Part": "C8734", "JLCPCB Part Class": "Extended Part"}},
+            ],
+        }
+
+        with patch.object(api, "_urlopen", side_effect=[self._make_resp(lceda_payload), self._make_resp(pro_payload)]):
+            result = api.search_components_cn("10k 0603", page=1, page_size=50)
+
+        assert result["total"] == 2
+        assert len(result["results"]) == 2
+
+        r0 = result["results"][0]
+        assert r0["lcsc"] == "C25804"
+        assert r0["stock"] == 58734
+        assert r0["type"] == "Basic"
+        assert r0["price"] == 0.0101
+        assert r0["currency"] == "¥"
+        assert r0["url"] == "https://item.szlcsc.com/26547.html"
+        assert r0["datasheet"] == "https://atta.szlcsc.com/upload/public/pdf/source/test.pdf"
+        assert r0["image_url"] == "https://alimg.szlcsc.com/a.jpg"
+
+        r1 = result["results"][1]
+        assert r1["lcsc"] == "C8734"
+        assert r1["stock"] == 52108
+        assert r1["type"] == "Extended"
+        assert r1["datasheet"] == "https://atta.szlcsc.com/full.pdf"
+        assert r1["image_url"] == ""
+
+    def test_search_components_cn_part_type_lookup_failure_falls_back(self):
+        lceda_payload = {
+            "code": 200,
+            "ok": True,
+            "result": {
+                "total": 1,
+                "productList": [
+                    {
+                        "id": 26547,
+                        "code": "C25804",
+                        "name": "Resistor",
+                        "model": "0603WAF1002T5E",
+                        "brandName": "UNI-ROYAL",
+                        "standard": "0603",
+                        "catalogName": "Resistors",
+                        "stockNumber": "100",
+                        "priceList": [],
+                        "image": None,
+                        "pdfFileUrl": None,
+                    }
+                ],
+            },
+        }
+
+        def side_effect(req, timeout=15):
+            if "searchByCodes" in req.full_url:
+                raise urllib.error.URLError("timeout")
+            return self._make_resp(lceda_payload)
+
+        with patch.object(api, "_urlopen", side_effect=side_effect):
+            result = api.search_components_cn("C25804")
+
+        assert result["total"] == 1
+        assert result["results"][0]["type"] == "Extended"
+        assert result["results"][0]["price"] is None
+
+    def test_search_components_cn_api_error_code(self):
+        err_payload = {"code": 411, "msg": "强制用户登录！！！", "ok": False}
+        with patch.object(api, "_urlopen", return_value=self._make_resp(err_payload)):
+            with pytest.raises(APIError, match="强制用户登录"):
+                api.search_components_cn("STM32")
+
+    def test_search_components_cn_http_error(self):
+        def raise_error(*args, **kwargs):
+            raise urllib.error.HTTPError("url", 500, "Server Error", {}, None)
+
+        with patch.object(api, "_urlopen", raise_error):
+            with pytest.raises(APIError, match="Search failed"):
+                api.search_components_cn("STM32")
 
 
 class TestDownloadStep:

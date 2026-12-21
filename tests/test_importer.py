@@ -1442,7 +1442,7 @@ class TestReuseFootprint:
         dummy_pretty = tmp_path / "dummy_Package_DIP.pretty"
         dummy_pretty.mkdir(parents=True, exist_ok=True)
         dummy_fp_file = dummy_pretty / "DIP-8_W7.62mm.kicad_mod"
-        
+
         dummy_fp_content = """(footprint "DIP-8_W7.62mm" (version 20240108) (generator pcbnew)
   (layer "F.Cu")
   (descr "Original Description")
@@ -1456,11 +1456,7 @@ class TestReuseFootprint:
         dummy_fp_file.write_text(dummy_fp_content, encoding="utf-8")
 
         # Mock footprint search to return our dummy library
-        monkeypatch.setattr(
-            importer,
-            "_iter_footprint_libraries",
-            lambda *a, **k: [("Package_DIP", str(dummy_pretty))]
-        )
+        monkeypatch.setattr(importer, "_iter_footprint_libraries", lambda *a, **k: [("Package_DIP", str(dummy_pretty))])
 
         result = importer.import_component(
             "C123",
@@ -1474,12 +1470,12 @@ class TestReuseFootprint:
         assert result is not None
         # Symbol should point to the copied footprint in TestLib
         assert symbol_kwargs["footprint_ref"] == "TestLib:TestPart"
-        
+
         # Verify the copied footprint file
         copied_fp_path = tmp_path / "TestLib.pretty" / "TestPart.kicad_mod"
         assert copied_fp_path.exists()
         copied_content = copied_fp_path.read_text(encoding="utf-8")
-        
+
         assert '(footprint "TestPart"' in copied_content
         assert '(descr "Test description")' in copied_content
         # Datasheet property should be updated
@@ -1491,7 +1487,7 @@ class TestReuseFootprint:
 
     def test_datasheet_precedence(self, tmp_path, monkeypatch):
         fake_comp = self._make_fake_comp()
-        fake_comp["datasheet"] = "https://item.szlcsc.com/incorrect.html" # community link
+        fake_comp["datasheet"] = "https://item.szlcsc.com/incorrect.html"  # community link
         symbol_kwargs = {}
 
         def capture_sym(*args, **kwargs):
@@ -1501,19 +1497,19 @@ class TestReuseFootprint:
         monkeypatch.setattr(importer, "fetch_full_component", lambda _, **kw: fake_comp)
         monkeypatch.setattr(importer, "parse_symbol_shapes", lambda *a, **k: self._make_fake_symbol())
         monkeypatch.setattr(importer, "write_symbol", capture_sym)
-        
+
         class MockFootprint:
             pads = []
             tracks = []
             model = None
-            
+
         monkeypatch.setattr(importer, "parse_footprint_shapes", lambda *a, **k: MockFootprint())
         monkeypatch.setattr(importer, "write_footprint", lambda *a, **k: "(footprint TestPart)\n")
 
         # Mock the search_components search result with correct links
         fake_search_result = {
             "datasheet": "https://example.com/correct_manual.pdf",
-            "url": "https://item.szlcsc.com/correct_detail.html"
+            "url": "https://item.szlcsc.com/correct_detail.html",
         }
 
         # Import component with search result
@@ -1530,10 +1526,7 @@ class TestReuseFootprint:
         assert symbol_kwargs["datasheet"] == "https://example.com/correct_manual.pdf"
 
         # Import component with search result containing only url (e.g. from Chinese search tab)
-        fake_search_result_cn = {
-            "datasheet": "",
-            "url": "https://item.szlcsc.com/correct_detail.html"
-        }
+        fake_search_result_cn = {"datasheet": "", "url": "https://item.szlcsc.com/correct_detail.html"}
 
         result_cn = importer.import_component(
             "C123",
@@ -1566,7 +1559,9 @@ class TestReuseFootprint:
             "uuid_3d": "model_uuid_123",
         }
         fake_fp = EEFootprint()
-        fake_fp.pads.append(EEPad(shape="RECT", x=0, y=0, width=1, height=1, layer="1", number="1", drill=0, rotation=0))
+        fake_fp.pads.append(
+            EEPad(shape="RECT", x=0, y=0, width=1, height=1, layer="1", number="1", drill=0, rotation=0)
+        )
         written_model_paths = []
 
         def fake_save(dir, name, step_data=None, wrl_source=None):
@@ -1621,7 +1616,9 @@ class TestReuseFootprint:
             "uuid_3d": "model_uuid_123",
         }
         fake_fp = EEFootprint()
-        fake_fp.pads.append(EEPad(shape="RECT", x=0, y=0, width=1, height=1, layer="1", number="1", drill=0, rotation=0))
+        fake_fp.pads.append(
+            EEPad(shape="RECT", x=0, y=0, width=1, height=1, layer="1", number="1", drill=0, rotation=0)
+        )
         written_model_paths = []
 
         def fake_save(dir, name, step_data=None, wrl_source=None):
@@ -1676,7 +1673,9 @@ class TestReuseFootprint:
             "uuid_3d": "model_uuid_123",
         }
         fake_fp = EEFootprint()
-        fake_fp.pads.append(EEPad(shape="RECT", x=0, y=0, width=1, height=1, layer="1", number="1", drill=0, rotation=0))
+        fake_fp.pads.append(
+            EEPad(shape="RECT", x=0, y=0, width=1, height=1, layer="1", number="1", drill=0, rotation=0)
+        )
         written_model_paths = []
 
         def fake_save(dir, name, step_data=None, wrl_source=None):

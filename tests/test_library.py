@@ -4,7 +4,6 @@ import os
 import tempfile
 
 from kicad_jlcimport.kicad.library import (
-    _remove_symbol,
     _update_lib_table,
     add_symbol_to_lib,
     ensure_lib_structure,
@@ -206,25 +205,36 @@ class TestUpdateLibTable:
             assert text1 == text2  # No change
 
 
-class TestRemoveSymbol:
-    def test_removes_simple_symbol(self):
-        content = '(kicad_symbol_lib\n  (symbol "R_100"\n    (pin_names)\n  )\n)\n'
-        result = _remove_symbol(content, "R_100")
-        assert '(symbol "R_100"' not in result
-        assert "(kicad_symbol_lib" in result
+class TestOverwriteReplacesSymbol:
+    def _overwrite(self, tmp_path, content, name, new):
+        sym_path = str(tmp_path / "test.kicad_sym")
+        with open(sym_path, "w", encoding="utf-8") as f:
+            f.write(content)
+        assert add_symbol_to_lib(sym_path, name, new, overwrite=True) is True
+        with open(sym_path, encoding="utf-8") as f:
+            return f.read()
 
-    def test_removes_one_of_many(self):
+    def test_replaces_simple_symbol(self, tmp_path):
+        content = '(kicad_symbol_lib\n  (symbol "R_100"\n    (pin_names)\n  )\n)\n'
+        result = self._overwrite(tmp_path, content, "R_100", '  (symbol "R_100"\n    (new)\n  )\n')
+        assert "(pin_names)" not in result
+        assert "(new)" in result
+        assert result.startswith("(kicad_symbol_lib")
+
+    def test_replaces_one_of_many(self, tmp_path):
         content = (
             '(kicad_symbol_lib\n  (symbol "R_100"\n    (pin_names)\n  )\n  (symbol "C_100"\n    (pin_names)\n  )\n)\n'
         )
-        result = _remove_symbol(content, "R_100")
-        assert '(symbol "R_100"' not in result
+        result = self._overwrite(tmp_path, content, "R_100", '  (symbol "R_100"\n    (new)\n  )\n')
+        assert result.count("(pin_names)") == 1
         assert '(symbol "C_100"' in result
+        assert result.index('(symbol "R_100"') < result.index('(symbol "C_100"')
 
-    def test_nonexistent_symbol_unchanged(self):
+    def test_absent_symbol_is_appended(self, tmp_path):
         content = '(kicad_symbol_lib\n  (symbol "R_100")\n)\n'
-        result = _remove_symbol(content, "X_999")
-        assert result == content
+        result = self._overwrite(tmp_path, content, "X_999", '  (symbol "X_999")\n')
+        assert '(symbol "R_100")' in result
+        assert '(symbol "X_999")' in result
 
 
 class TestFindBestMatchingFootprint:
@@ -343,3 +353,38 @@ class TestAddSymbolToLibVersions:
             assert "(version 20231120)" in text
             assert "generator_version" not in text
             assert '(generator "JLCImport")' in text
+
+
+class TestEnvVarsAndModelPathResolution:
+    def test_env_vars_config_and_resolve(self, monkeypatch, tmp_path):
+        from kicad_jlcimport.kicad.library import (
+            get_configured_env_vars,
+            resolve_model_var_path,
+            set_configured_env_var,
+        )
+
+        fake_config = str(tmp_path / "jlcimport.json")
+        monkeypatch.setattr("kicad_jlcimport.kicad.library._config_path", lambda: fake_config)
+
+        # Set env vars
+        jlc_dir = str(tmp_path / "Libraries" / "JLC")
+        jlc_3d_dir = str(tmp_path / "Libraries" / "JLC" / "JLC.3dshapes")
+        set_configured_env_var("KICAD_JLC_DIR", jlc_dir)
+        set_configured_env_var("KICAD_JLC_3D_DIR", jlc_3d_dir)
+
+        vars_map = get_configured_env_vars()
+        assert vars_map["KICAD_JLC_DIR"] == jlc_dir
+        assert vars_map["KICAD_JLC_3D_DIR"] == jlc_3d_dir
+
+        # Test resolving KICAD_JLC_3D_DIR
+        res1 = resolve_model_var_path(jlc_3d_dir, "JLCImport", "SOIC-8", "step")
+        assert res1 == "${KICAD_JLC_3D_DIR}/SOIC-8.step"
+
+        # Test resolving KICAD_JLC_DIR
+        custom_3d_dir = os.path.join(jlc_dir, "JLCImport.3dshapes")
+        res2 = resolve_model_var_path(custom_3d_dir, "JLCImport", "SOIC-8", "wrl")
+        assert res2 == "${KICAD_JLC_DIR}/JLCImport.3dshapes/SOIC-8.wrl"
+
+        # Test unmapped dir returns None
+        res_none = resolve_model_var_path("/some/other/path", "JLCImport", "SOIC-8", "step")
+        assert res_none is None

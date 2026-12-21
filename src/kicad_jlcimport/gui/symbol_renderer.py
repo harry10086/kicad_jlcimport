@@ -7,6 +7,7 @@ import xml.etree.ElementTree as ET
 
 try:
     import wx
+
     _has_wx = True
 except (ImportError, ModuleNotFoundError):
     wx = None
@@ -15,6 +16,7 @@ except (ImportError, ModuleNotFoundError):
 try:
     if _has_wx:
         import wx.svg
+
         _has_svg = True
     else:
         _has_svg = False
@@ -149,7 +151,7 @@ def has_svg_support() -> bool:
 
 
 def render_svg_bitmap(svg_string: str, size: int = 160) -> wx.Bitmap | None:
-    """Render an SVG string to a wx.Bitmap, scaled to fit *size* x *size*.
+    """Render an SVG string to a centered *size* x *size* wx.Bitmap.
 
     Uses wx.svg if available, otherwise falls back to a custom DC-based
     renderer that handles EasyEDA's SVG subset.
@@ -165,7 +167,22 @@ def render_svg_bitmap(svg_string: str, size: int = 160) -> wx.Bitmap | None:
             return _render_svg_fallback(processed, size)
         if img.width <= 0 or img.height <= 0:
             return _render_svg_fallback(processed, size)
-        return img.ConvertToScaledBitmap(wx.Size(size, size))
+        pad = max(6, size // 24)
+        avail = max(size - 2 * pad, 1)
+        scale = min(avail / img.width, avail / img.height)
+        draw_w = max(int(round(img.width * scale)), 1)
+        draw_h = max(int(round(img.height * scale)), 1)
+        scaled = img.ConvertToScaledBitmap(wx.Size(draw_w, draw_h))
+        # Composite onto a square size x size canvas so non-square SVGs are centered
+        canvas = wx.Bitmap(size, size)
+        dc = wx.MemoryDC(canvas)
+        dc.SetBackground(wx.Brush(wx.Colour(255, 255, 255)))
+        dc.Clear()
+        ox = (size - scaled.GetWidth()) // 2
+        oy = (size - scaled.GetHeight()) // 2
+        dc.DrawBitmap(scaled, ox, oy, True)
+        dc.SelectObject(wx.NullBitmap)
+        return canvas
 
     return _render_svg_fallback(processed, size)
 
@@ -530,8 +547,8 @@ def _draw_cubic(dc, x0, y0, x1, y1, x2, y2, x3, y3, tx, ty, segments=12):
     for i in range(1, segments + 1):
         t = i / segments
         u = 1 - t
-        x = u ** 3 * x0 + 3 * u ** 2 * t * x1 + 3 * u * t ** 2 * x2 + t ** 3 * x3
-        y = u ** 3 * y0 + 3 * u ** 2 * t * y1 + 3 * u * t ** 2 * y2 + t ** 3 * y3
+        x = u**3 * x0 + 3 * u**2 * t * x1 + 3 * u * t**2 * x2 + t**3 * x3
+        y = u**3 * y0 + 3 * u**2 * t * y1 + 3 * u * t**2 * y2 + t**3 * y3
         dc.DrawLine(tx(px), ty(py), tx(x), ty(y))
         px, py = x, y
 
@@ -542,7 +559,7 @@ def _draw_quadratic(dc, x0, y0, x1, y1, x2, y2, tx, ty, segments=10):
     for i in range(1, segments + 1):
         t = i / segments
         u = 1 - t
-        x = u ** 2 * x0 + 2 * u * t * x1 + t ** 2 * x2
-        y = u ** 2 * y0 + 2 * u * t * y1 + t ** 2 * y2
+        x = u**2 * x0 + 2 * u * t * x1 + t**2 * x2
+        y = u**2 * y0 + 2 * u * t * y1 + t**2 * y2
         dc.DrawLine(tx(px), ty(py), tx(x), ty(y))
         px, py = x, y

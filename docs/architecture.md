@@ -23,7 +23,16 @@ src/kicad_jlcimport/
 │   ├── library.py        #   Library structure and table management
 │   ├── version.py        #   KiCad version constants and feature flags
 │   └── _format.py        #   Float formatting, escaping, UUID helpers
-├── gui/                  # Standalone wxPython GUI
+├── ipc/                  # [v2.0] KiCad IPC / API live placement services
+│   ├── connection.py     #   KiCad IPC socket connection manager
+│   ├── board_service.py  #   PCB footprint injection & cursor attachment
+│   └── schematic_service.py # Schematic symbol injection & placement
+├── gui/                  # [v2.0] Standalone wxPython GUI & Tray/Hotkey
+│   ├── floating_frame.py #   Floating drawer window with edge folding
+│   ├── tray.py           #   System tray utility with context menu
+│   ├── hotkey.py         #   Global hotkey listener (Alt+Shift+J)
+│   ├── settings_dialog.py#   Library & environment variables settings
+│   └── symbol_renderer.py#   Vector symbol/footprint renderer
 ├── tui/                  # Terminal UI (Textual)
 ├── importer.py           # Import pipeline orchestrator
 ├── cli.py                # Command-line interface

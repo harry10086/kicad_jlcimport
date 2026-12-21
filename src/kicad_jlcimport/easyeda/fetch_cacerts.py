@@ -22,6 +22,8 @@ import urllib.request
 _HOSTS = [
     "easyeda.com",
     "modules.easyeda.com",
+    "lceda.cn",
+    "pro.lceda.cn",
     "jlcpcb.com",
     "www.jlcpcb.com",
     "lcsc.com",

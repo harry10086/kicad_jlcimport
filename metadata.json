@@ -1,8 +1,8 @@
 {
   "$schema": "https://go.kicad.org/pcm/schemas/v1",
   "name": "JLCImport",
-  "description": "KiCad 8/9/10 plugin to import components from JLCPCB/立创商城(szlcsc.com)",
-  "description_full": "Action plugin for KiCad 8/9/10 that imports symbols, footprints, and 3D models directly from JLCPCB/立创商城(szlcsc.com) into your project or global library.",
+  "description": "KiCad 8/9/10/11 plugin to import components from JLCPCB/立创商城 (IPC supported on KiCad 9/10/11)",
+  "description_full": "Action plugin and standalone desktop tool for KiCad 8/9/10/11. Features live IPC socket placement & cursor attachment (KiCad 9/10/11), floating drawer window, system tray, global hotkey, and direct EasyEDA component importing.",
   "identifier": "com.github.jvanderberg.kicad-jlcimport",
   "type": "plugin",
   "author": {
@@ -19,7 +19,7 @@
   },
   "versions": [
     {
-      "version": "1.6.8",
+      "version": "2.0.0",
       "status": "stable",
       "kicad_version": "8.0",
       "runtime": "swig"

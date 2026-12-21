@@ -221,7 +221,9 @@ class TestParseKicadMod:
     def test_3d_model_unresolvable(self, tmp_path, monkeypatch):
         from kicad_jlcimport.kicad.footprint_parser import _parse_kicad_mod
 
-        monkeypatch.setattr("kicad_jlcimport.kicad.footprint_parser.resolve_kicad_var", lambda key, kicad_version=10: "")
+        monkeypatch.setattr(
+            "kicad_jlcimport.kicad.footprint_parser.resolve_kicad_var", lambda key, kicad_version=10: ""
+        )
 
         fp_file = tmp_path / "test.kicad_mod"
         fp_file.write_text('(footprint "X"\n  (model "${KICAD9_3DMODEL_DIR}/missing.wrl")\n)\n')
@@ -233,7 +235,9 @@ class TestParseKicadMod:
         """KIPRJMOD should be resolved via project_dir parameter."""
         from kicad_jlcimport.kicad.footprint_parser import _parse_kicad_mod
 
-        monkeypatch.setattr("kicad_jlcimport.kicad.footprint_parser.resolve_kicad_var", lambda key, kicad_version=10: "")
+        monkeypatch.setattr(
+            "kicad_jlcimport.kicad.footprint_parser.resolve_kicad_var", lambda key, kicad_version=10: ""
+        )
 
         proj_dir = tmp_path / "project"
         proj_dir.mkdir()
@@ -250,7 +254,9 @@ class TestParseKicadMod:
         """Without project_dir, KIPRJMOD stays unresolved."""
         from kicad_jlcimport.kicad.footprint_parser import _parse_kicad_mod
 
-        monkeypatch.setattr("kicad_jlcimport.kicad.footprint_parser.resolve_kicad_var", lambda key, kicad_version=10: "")
+        monkeypatch.setattr(
+            "kicad_jlcimport.kicad.footprint_parser.resolve_kicad_var", lambda key, kicad_version=10: ""
+        )
 
         fp_file = tmp_path / "test.kicad_mod"
         fp_file.write_text('(footprint "X"\n  (model "${KIPRJMOD}/model.wrl")\n)\n')
@@ -377,6 +383,7 @@ class TestFindKicadDataDir:
     def test_macos_finds_versioned_dir(self, monkeypatch):
         monkeypatch.setattr("kicad_jlcimport.kicad.library.sys.platform", "darwin")
         import os
+
         expected = os.path.join("/Applications", "KiCad 10", "KiCad.app", "Contents", "SharedSupport")
         monkeypatch.setattr(
             "kicad_jlcimport.kicad.library.os.listdir",
@@ -393,6 +400,7 @@ class TestFindKicadDataDir:
         """Plain 'KiCad' dir (no version number) should match any major."""
         monkeypatch.setattr("kicad_jlcimport.kicad.library.sys.platform", "darwin")
         import os
+
         shared = os.path.join("/Applications", "KiCad", "KiCad.app", "Contents", "SharedSupport")
         monkeypatch.setattr(
             "kicad_jlcimport.kicad.library.os.listdir",
@@ -543,6 +551,7 @@ class TestExpandLibUriKiprjmod:
         pretty = tmp_path / "MyLib.pretty"
         pretty.mkdir()
         import os
+
         result = library._expand_lib_uri("${KIPRJMOD}/MyLib.pretty", project_dir=str(tmp_path))
         assert os.path.normpath(result) == os.path.normpath(str(pretty))
 

@@ -8,20 +8,23 @@ writers and library management code can target any supported version cleanly.
 KICAD_V8 = 8
 KICAD_V9 = 9
 KICAD_V10 = 10
+KICAD_V11 = 11
 DEFAULT_KICAD_VERSION = KICAD_V10
-SUPPORTED_VERSIONS = (KICAD_V8, KICAD_V9, KICAD_V10)
+SUPPORTED_VERSIONS = (KICAD_V8, KICAD_V9, KICAD_V10, KICAD_V11)
 
 # S-expression version stamps per major KiCad version
 _SYMBOL_FORMAT_VERSIONS = {
     KICAD_V8: "20231120",
     KICAD_V9: "20241209",
     KICAD_V10: "20241209",
+    KICAD_V11: "20241209",
 }
 
 _FOOTPRINT_FORMAT_VERSIONS = {
     KICAD_V8: "20240108",
     KICAD_V9: "20241229",
     KICAD_V10: "20241229",
+    KICAD_V11: "20241229",
 }
 
 
@@ -60,6 +63,7 @@ _DIR_VERSION_NAMES = {
     KICAD_V8: "8.0",
     KICAD_V9: "9.0",
     KICAD_V10: "10.0",
+    KICAD_V11: "11.0",
 }
 
 

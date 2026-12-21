@@ -30,7 +30,16 @@ class JLCImportPlugin(pcbnew.ActionPlugin):
 
     def Run(self):
         if JLCImportPlugin._dialog is not None:
-            JLCImportPlugin._dialog.Raise()
+            dlg = JLCImportPlugin._dialog
+            try:
+                if hasattr(dlg, "IsIconized") and dlg.IsIconized():
+                    dlg.Iconize(False)
+                if hasattr(dlg, "Restore"):
+                    dlg.Restore()
+                dlg.Raise()
+                dlg.SetFocus()
+            except Exception:
+                pass
             return
         board = pcbnew.GetBoard()
         kicad_version = detect_kicad_version_from_pcbnew()

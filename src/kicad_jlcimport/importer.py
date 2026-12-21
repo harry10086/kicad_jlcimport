@@ -7,40 +7,60 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Callable
 
 try:
-    from .easyeda.api import download_step, download_wrl_source, fetch_full_component, search_components, search_components_cn
+    from .easyeda.api import (
+        download_step,
+        download_wrl_source,
+        fetch_full_component,
+        search_components,
+        search_components_cn,
+    )
     from .easyeda.parser import parse_footprint_shapes, parse_symbol_shapes
     from .kicad.footprint_writer import write_footprint
     from .kicad.library import (
         _default_3rdparty_dir,
+        _iter_footprint_libraries,
+        _update_footprint_properties,
         add_symbol_to_lib,
+        check_symbol_lib,
         ensure_lib_structure,
         find_best_matching_footprint,
+        resolve_model_var_path,
         sanitize_name,
         save_footprint,
         update_global_lib_tables,
         update_project_lib_tables,
-        _iter_footprint_libraries,
-        _update_footprint_properties,
+        validate_lib_name,
     )
-    from .kicad.model3d import compute_model_transform, save_models
+    from .kicad.model3d import ANCHOR_FOOTPRINT, PINS_ALIGNED, PINS_OFFSET, place_model, save_models
+    from .kicad.model_checks import ModelCheck, check_model
     from .kicad.symbol_writer import write_symbol
 except (ImportError, ValueError):
-    from easyeda.api import download_step, download_wrl_source, fetch_full_component, search_components, search_components_cn
+    from easyeda.api import (
+        download_step,
+        download_wrl_source,
+        fetch_full_component,
+        search_components,
+        search_components_cn,
+    )
     from easyeda.parser import parse_footprint_shapes, parse_symbol_shapes
     from kicad.footprint_writer import write_footprint
     from kicad.library import (
         _default_3rdparty_dir,
+        _iter_footprint_libraries,
+        _update_footprint_properties,
         add_symbol_to_lib,
+        check_symbol_lib,
         ensure_lib_structure,
         find_best_matching_footprint,
+        resolve_model_var_path,
         sanitize_name,
         save_footprint,
         update_global_lib_tables,
         update_project_lib_tables,
-        _iter_footprint_libraries,
-        _update_footprint_properties,
+        validate_lib_name,
     )
-    from kicad.model3d import compute_model_transform, save_models
+    from kicad.model3d import ANCHOR_FOOTPRINT, PINS_ALIGNED, PINS_OFFSET, place_model, save_models
+    from kicad.model_checks import ModelCheck, check_model
     from kicad.symbol_writer import write_symbol
 try:
     from .kicad.version import DEFAULT_KICAD_VERSION, has_generator_version, symbol_format_version
@@ -94,13 +114,8 @@ def _check_existing_files(
     if os.path.exists(fp_path):
         existing.append("footprint")
     sym_path = os.path.join(lib_dir, f"{lib_name}.kicad_sym")
-    if os.path.exists(sym_path):
-        try:
-            with open(sym_path, encoding="utf-8") as f:
-                if f'(symbol "{sym_name}"' in f.read():
-                    existing.append("symbol")
-        except (PermissionError, OSError):
-            pass
+    if sym_name in check_symbol_lib(sym_path):
+        existing.append("symbol")
     models_dir = os.path.join(lib_dir, f"{lib_name}.3dshapes")
     step_path = os.path.join(models_dir, f"{model_name}.step")
     wrl_path = os.path.join(models_dir, f"{model_name}.wrl")
@@ -109,17 +124,30 @@ def _check_existing_files(
     return existing
 
 
+check_existing_files = _check_existing_files
+
+
 def _global_model_path(lib_dir: str, lib_name: str, model_name: str, kicad_version: int, ext: str = "wrl") -> str:
     """Build the 3D model path for a global library import.
 
-    Uses the ``${KICADxx_3RD_PARTY}`` variable when the library lives in the
-    default 3rd-party directory, otherwise falls back to an absolute path so
-    custom directories (e.g. ~/Downloads) resolve correctly.
+    Uses configured environment variables (like KICAD_JLC_3D_DIR or KICAD_JLC_DIR)
+    if matching, or the ``${KICADxx_3RD_PARTY}`` variable when the library lives in the
+    default 3rd-party directory, otherwise falls back to an absolute path.
     """
+    models_dir = os.path.join(lib_dir, f"{lib_name}.3dshapes")
+    resolved = resolve_model_var_path(models_dir, lib_name, model_name, ext)
+    if resolved:
+        return resolved
     default_dir = _default_3rdparty_dir(kicad_version)
     if os.path.normpath(lib_dir) == os.path.normpath(default_dir):
         return f"${{KICAD{kicad_version}_3RD_PARTY}}/{lib_name}.3dshapes/{model_name}.{ext}"
     return os.path.join(lib_dir, f"{lib_name}.3dshapes", f"{model_name}.{ext}").replace("\\", "/")
+
+
+def _log_model_check(check: ModelCheck, log: Callable[[str], None]) -> None:
+    """Report problems the physical model checks found."""
+    for detail in check.details:
+        log(f"  Warning: 3D model {detail}; check it in the 3D viewer")
 
 
 def import_component(
@@ -175,6 +203,9 @@ def import_component(
     Returns:
         dict with keys: title, name, fp_content, sym_content; or None if cancelled.
     """
+    if not export_only:
+        lib_name = validate_lib_name(lib_name)
+
     if component_data is not None:
         comp = component_data
     else:
@@ -199,12 +230,12 @@ def import_component(
             comp["manufacturer"] = search_result["brand"]
         if search_result.get("description"):
             comp["description"] = search_result["description"]
-        
+
         # Prioritize official PDF datasheet or catalog page URL over EasyEDA community link
         datasheet_link = search_result.get("datasheet") or search_result.get("url")
         if datasheet_link:
             comp["datasheet"] = datasheet_link
-            
+
         # Some EasyEDA payloads omit package while JLC search results include it.
         if search_result.get("package") and not comp.get("package"):
             comp["package"] = search_result["package"]
@@ -325,9 +356,18 @@ def import_component(
             log("Downloading 3D model data...")
             wrl_source = download_wrl_source(uuid_3d)
         if footprint.model:
-            model_offset, model_rotation = compute_model_transform(
-                footprint.model, comp["fp_origin_x"], comp["fp_origin_y"], wrl_source
+            placement = place_model(
+                footprint.model, comp["fp_origin_x"], comp["fp_origin_y"], wrl_source, footprint.pads
             )
+            model_offset, model_rotation = placement.offset, placement.rotation
+            if placement.anchor == ANCHOR_FOOTPRINT:
+                log("  3D model: EasyEDA's placement data is unusable; centred on the footprint")
+            if placement.pins == PINS_ALIGNED:
+                log("  3D model: pins aligned to pads")
+            elif placement.pins == PINS_OFFSET:
+                log("  3D model: placed from EasyEDA data; pins land on their pads")
+            model_check = check_model(footprint, placement, wrl_source)
+            _log_model_check(model_check, log)
 
     # Parse symbol (may have multiple units)
     sym_content = ""
@@ -498,7 +538,7 @@ def _export_only(
                     break
         if src_fp_path:
             try:
-                with open(src_fp_path, "r", encoding="utf-8", errors="replace") as sf:
+                with open(src_fp_path, encoding="utf-8", errors="replace") as sf:
                     src_content = sf.read()
                 fp_content = _update_footprint_properties(
                     src_content,
@@ -640,10 +680,13 @@ def _import_to_library(
         wrl_data_source = wrl_source
 
         if model_format == 0:  # Prefer WRL
-            # WRL source is usually already fetched in the parent for transform computation
-            if wrl_data_source is None:
-                wrl_data_source = download_wrl_source(uuid_3d)
-            step_path, wrl_path = save_models(paths["models_dir"], model_name, None, wrl_data_source)
+            need_wrl = overwrite or not wrl_existed
+            wrl_to_save = None
+            if need_wrl:
+                wrl_to_save = wrl_data_source if wrl_data_source is not None else download_wrl_source(uuid_3d)
+            step_path, wrl_path = save_models(paths["models_dir"], model_name, None, wrl_to_save)
+            if not wrl_path and wrl_existed:
+                wrl_path = wrl_dest
         elif model_format == 1:  # Prefer STEP
             need_step = overwrite or not step_existed
             if need_step:
@@ -655,28 +698,41 @@ def _import_to_library(
             step_available = (step_data is not None) or step_existed
             if step_available:
                 step_path, wrl_path = save_models(paths["models_dir"], model_name, step_data, None)
+                if not step_path and step_existed:
+                    step_path = step_dest
             else:
                 need_wrl = overwrite or not wrl_existed
-                if need_wrl and wrl_data_source is None:
-                    wrl_data_source = download_wrl_source(uuid_3d)
-                step_path, wrl_path = save_models(paths["models_dir"], model_name, None, wrl_data_source)
+                wrl_to_save = None
+                if need_wrl:
+                    wrl_to_save = wrl_data_source if wrl_data_source is not None else download_wrl_source(uuid_3d)
+                step_path, wrl_path = save_models(paths["models_dir"], model_name, None, wrl_to_save)
+                if not wrl_path and wrl_existed:
+                    wrl_path = wrl_dest
         else:  # Both
             need_step = overwrite or not step_existed
-            need_wrl = wrl_data_source is None and (overwrite or not wrl_existed)
-            if need_step and need_wrl:
+            need_wrl = overwrite or not wrl_existed
+            wrl_to_save = None
+            if need_step and need_wrl and wrl_data_source is None:
                 with ThreadPoolExecutor(max_workers=2) as pool:
                     step_future = pool.submit(download_step, uuid_3d)
                     wrl_future = pool.submit(download_wrl_source, uuid_3d)
                     step_data = step_future.result()
-                    wrl_data_source = wrl_future.result()
+                    wrl_to_save = wrl_future.result()
             else:
                 if need_step:
                     step_data = download_step(uuid_3d)
                 if need_wrl:
-                    wrl_data_source = download_wrl_source(uuid_3d)
-            step_path, wrl_path = save_models(paths["models_dir"], model_name, step_data, wrl_data_source)
+                    wrl_to_save = wrl_data_source if wrl_data_source is not None else download_wrl_source(uuid_3d)
+            step_path, wrl_path = save_models(paths["models_dir"], model_name, step_data, wrl_to_save)
+            if not step_path and step_existed:
+                step_path = step_dest
+            if not wrl_path and wrl_existed:
+                wrl_path = wrl_dest
 
         def get_model_path_by_ext(ext: str) -> str:
+            resolved = resolve_model_var_path(paths["models_dir"], lib_name, model_name, ext)
+            if resolved:
+                return resolved
             if use_global:
                 return _global_model_path(lib_dir, lib_name, model_name, kicad_version, ext=ext)
             else:
@@ -740,7 +796,7 @@ def _import_to_library(
                     break
         if src_fp_path:
             try:
-                with open(src_fp_path, "r", encoding="utf-8", errors="replace") as sf:
+                with open(src_fp_path, encoding="utf-8", errors="replace") as sf:
                     src_content = sf.read()
                 fp_content = _update_footprint_properties(
                     src_content,
@@ -779,4 +835,11 @@ def _import_to_library(
         if newly_created:
             log("NOTE: Reopen project for new library tables to take effect.")
 
-    return {"title": title, "name": name, "fp_content": fp_content, "sym_content": sym_content}
+    return {
+        "title": title,
+        "name": name,
+        "fp_name": fp_name,
+        "footprint_ref": footprint_ref,
+        "fp_content": fp_content,
+        "sym_content": sym_content,
+    }

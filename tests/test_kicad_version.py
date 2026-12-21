@@ -7,6 +7,7 @@ from kicad_jlcimport.kicad.version import (
     KICAD_V8,
     KICAD_V9,
     KICAD_V10,
+    KICAD_V11,
     SUPPORTED_VERSIONS,
     detect_kicad_version_from_pcbnew,
     footprint_format_version,
@@ -30,10 +31,14 @@ class TestConstants:
     def test_kicad_v10(self):
         assert KICAD_V10 == 10
 
+    def test_kicad_v11(self):
+        assert KICAD_V11 == 11
+
     def test_supported_versions(self):
         assert KICAD_V8 in SUPPORTED_VERSIONS
         assert KICAD_V9 in SUPPORTED_VERSIONS
         assert KICAD_V10 in SUPPORTED_VERSIONS
+        assert KICAD_V11 in SUPPORTED_VERSIONS
 
 
 class TestValidateKicadVersion:
@@ -50,9 +55,12 @@ class TestValidateKicadVersion:
     def test_valid_v10(self):
         assert validate_kicad_version(10) == 10
 
-    def test_invalid_version_11(self):
+    def test_valid_v11(self):
+        assert validate_kicad_version(11) == 11
+
+    def test_invalid_version_12(self):
         with pytest.raises(ValueError):
-            validate_kicad_version(11)
+            validate_kicad_version(12)
 
 
 class TestSymbolFormatVersion:
@@ -64,6 +72,9 @@ class TestSymbolFormatVersion:
 
     def test_v10(self):
         assert symbol_format_version(KICAD_V10) == "20241209"
+
+    def test_v11(self):
+        assert symbol_format_version(KICAD_V11) == "20241209"
 
     def test_default(self):
         assert symbol_format_version() == "20241209"
@@ -79,6 +90,9 @@ class TestFootprintFormatVersion:
     def test_v10(self):
         assert footprint_format_version(KICAD_V10) == "20241229"
 
+    def test_v11(self):
+        assert footprint_format_version(KICAD_V11) == "20241229"
+
     def test_default(self):
         assert footprint_format_version() == "20241229"
 
@@ -93,6 +107,9 @@ class TestHasGeneratorVersion:
     def test_v10(self):
         assert has_generator_version(KICAD_V10) is True
 
+    def test_v11(self):
+        assert has_generator_version(KICAD_V11) is True
+
 
 class TestHasEmbeddedFonts:
     def test_v8(self):
@@ -103,6 +120,9 @@ class TestHasEmbeddedFonts:
 
     def test_v10(self):
         assert has_embedded_fonts(KICAD_V10) is True
+
+    def test_v11(self):
+        assert has_embedded_fonts(KICAD_V11) is True
 
 
 class TestDetectKicadVersionFromPcbnew:

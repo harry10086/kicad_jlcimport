@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import logging
 import math
 import os
 import re
@@ -11,6 +12,8 @@ import traceback
 import webbrowser
 
 import wx
+
+logger = logging.getLogger(__name__)
 
 try:
     from .categories import CATEGORIES
@@ -24,10 +27,12 @@ try:
         filter_by_type,
         search_components_cn,
     )
+    from .gui.settings_dialog import LibrarySettingsDialog
     from .gui.symbol_renderer import has_svg_support, render_svg_bitmap
     from .importer import import_component
+    from .ipc import get_ipc_connection, inject_symbol_to_schematic, place_footprint_interactive
     from .kicad.footprint_parser import _parse_kicad_mod
-    from .kicad.library import get_global_lib_dir, load_config, save_config
+    from .kicad.library import find_best_matching_footprint, get_global_lib_dir, load_config, sanitize_name, save_config
     from .kicad.version import DEFAULT_KICAD_VERSION, SUPPORTED_VERSIONS
 except (ImportError, ValueError):
     from categories import CATEGORIES
@@ -41,12 +46,16 @@ except (ImportError, ValueError):
         filter_by_type,
         search_components_cn,
     )
+    from gui.settings_dialog import LibrarySettingsDialog
     from gui.symbol_renderer import has_svg_support, render_svg_bitmap
     from importer import import_component
+    from ipc import get_ipc_connection, inject_symbol_to_schematic, place_footprint_interactive
     from kicad.footprint_parser import _parse_kicad_mod
-    from kicad.library import get_global_lib_dir, load_config, save_config
+    from kicad.library import find_best_matching_footprint, get_global_lib_dir, load_config, sanitize_name, save_config
     from kicad.version import DEFAULT_KICAD_VERSION, SUPPORTED_VERSIONS
-def _bytes_to_wx_image(img_data: bytes) -> Optional[wx.Image]:
+
+
+def _bytes_to_wx_image(img_data: bytes) -> wx.Image | None:
     """Convert raw image bytes to wx.Image, handling JPEG, PNG, WEBP, GIF silently without wxLog errors."""
     if not img_data:
         return None
@@ -72,7 +81,7 @@ def _bytes_to_wx_image(img_data: bytes) -> Optional[wx.Image]:
             wx.BITMAP_TYPE_BMP,
         ]
         if hasattr(wx, "BITMAP_TYPE_WEBP"):
-            types_to_try.append(getattr(wx, "BITMAP_TYPE_WEBP"))
+            types_to_try.append(wx.BITMAP_TYPE_WEBP)
 
         for tp in types_to_try:
             img = wx.Image(io.BytesIO(img_data), type=tp)
@@ -1196,7 +1205,14 @@ class MetadataEditDialog(wx.Dialog):
         to make that clear.
         """
         easyeda_active = self._rb_import.GetValue()
-        for ctrl in (self._fp_name, self._model_name, self._fp_name_label, self._model_name_label, self._model_format, self._model_format_label):
+        for ctrl in (
+            self._fp_name,
+            self._model_name,
+            self._fp_name_label,
+            self._model_name_label,
+            self._model_format,
+            self._model_format_label,
+        ):
             ctrl.Enable(easyeda_active)
 
     def _on_browse_footprint(self, event) -> None:
@@ -1239,120 +1255,206 @@ class MetadataEditDialog(wx.Dialog):
         return result
 
 
-class _SpinnerOverlay(wx.Window):
-    """Transparent spinner overlay drawn on top of a parent widget.
+class _ModernBusyPopup(wx.Dialog):
+    """Modern, double-buffered modal floating card for background operations.
+    Runs in its own top-level window with 0 flicker and 0 grey-white wash."""
 
-    Uses ``wx.TRANSPARENT_WINDOW`` so the parent content shows through
-    and only the spinning arc is visible.  Interaction is blocked by
-    disabling the parent widget separately.
-    """
+    _TICK_MS = 33  # ~30 fps smooth animation
 
-    _ARC_RADIUS = 18
-    _ARC_WIDTH = 3
-    _SEGMENTS = 30
-    _ARC_SWEEP = 300
-    _TICK_MS = 50  # 20 fps — fast enough visually, slow enough not to starve CallAfter
-
-    def __init__(self, parent, target=None):
-        super().__init__(parent, style=wx.TRANSPARENT_WINDOW)
-        self._target = target
+    def __init__(self, parent=None, target=None):
+        super().__init__(parent, style=wx.BORDER_NONE | wx.STAY_ON_TOP)
+        self.SetDoubleBuffered(True)
+        self.SetBackgroundStyle(wx.BG_STYLE_PAINT)
+        self.Bind(wx.EVT_ERASE_BACKGROUND, lambda e: None)
+        self.SetSize((460, 220))
         self._angle = 0
+        self._inner_angle = 0
+        self._tick_count = 0
+        self._title = "正在处理中…"
+        self._subtitle = "请稍候…"
         self._timer = wx.Timer(self)
         self.Bind(wx.EVT_PAINT, self._on_paint)
         self.Bind(wx.EVT_TIMER, self._on_tick, self._timer)
+
+        # Absorb mouse clicks while active
+        self.Bind(wx.EVT_LEFT_DOWN, lambda e: None)
+        self.Bind(wx.EVT_RIGHT_DOWN, lambda e: None)
+
         self.Hide()
 
-    def show(self):
-        """Show the spinner and start animation. Safe to call from main thread only."""
-        if not self or not self.GetParent():
-            return
-        self._sync_position()
+    def is_busy(self) -> bool:
+        return self.IsShown()
+
+    def show(self, title: str = None, subtitle: str = None):
+        """Show the busy popup centered on parent."""
+        if title is not None:
+            self._title = title
+        if subtitle is not None:
+            self._subtitle = subtitle
+        parent = self.GetParent()
+        if parent and parent.IsShown():
+            pw, ph = parent.GetSize()
+            px, py = parent.GetScreenPosition()
+            w, h = self.GetSize()
+            self.SetPosition((px + (pw - w) // 2, py + (ph - h) // 2))
+        else:
+            self.Centre()
         self.Show()
         self.Raise()
-        # Use _TICK_MS — a 25 ms timer fires 40×/sec and floods the event queue,
-        # starving wx.CallAfter callbacks posted from background threads.
-        self._timer.Start(self._TICK_MS)
+        if not self._timer.IsRunning():
+            self._timer.Start(self._TICK_MS)
+        self.Refresh(False)
 
     def pause(self):
-        """Stop the timer without hiding. Prevents EVT_TIMER from starving wx.CallAfter."""
-        self._timer.Stop()
+        """Stop animation timer."""
+        if self._timer.IsRunning():
+            self._timer.Stop()
 
     def dismiss(self):
-        """Hide the spinner and stop animation. Safe to call from main thread only."""
-        self._timer.Stop()
-        if self and self.IsShown():
+        """Hide the popup and stop animation."""
+        if self._timer.IsRunning():
+            self._timer.Stop()
+        if self.IsShown():
             self.Hide()
 
-    def _sync_position(self):
-        if self._target:
-            rect = self._target.GetRect()
-            self.SetPosition(rect.GetPosition())
-            self.SetSize(rect.GetSize())
-        else:
-            self.SetPosition((0, 0))
-            self.SetSize(self.GetParent().GetClientSize())
-
     def _on_tick(self, event):
-        self._angle = (self._angle + 12) % 360  # faster apparent spin at lower fps
-        # Only re-sync position if we have a target (cheap check avoids layout churn)
-        if self._target:
-            self._sync_position()
-        self.Refresh()
+        self._tick_count += 1
+        self._angle = (self._angle + 9) % 360
+        self._inner_angle = (self._inner_angle - 12) % 360
+        self.Refresh(False)
 
     def _on_paint(self, event):
-        dc = wx.PaintDC(self)
+        try:
+            dc = wx.AutoBufferedPaintDC(self)
+        except Exception:
+            try:
+                dc = wx.PaintDC(self)
+            except Exception:
+                return
         gc = wx.GraphicsContext.Create(dc)
         if not gc:
-            # Traditional DC fallback if GC creation fails
             self._on_paint_classic(dc)
             return
 
         w, h = self.GetClientSize()
-        bg = wx.SystemSettings.GetColour(wx.SYS_COLOUR_WINDOW)
-        lum = (bg.Red() * 299 + bg.Green() * 587 + bg.Blue() * 114) // 1000
-        # Use a slightly brighter color for contrast without an ugly box
-        color = wx.Colour(220, 220, 220, 200) if lum < 128 else wx.Colour(60, 60, 60, 220)
-
-        cx, cy = w / 2.0, h / 2.0
-        r = self._ARC_RADIUS
+        if w <= 0 or h <= 0:
+            return
 
         gc.SetAntialiasMode(wx.ANTIALIAS_DEFAULT)
-        # Use a smooth path for the arc to ensure no pixel gaps
-        path = gc.CreatePath()
-        start_angle = math.radians(self._angle)
-        end_angle = math.radians(self._angle + self._ARC_SWEEP)
-        path.AddArc(cx, cy, r, start_angle, end_angle, True)
+        cx = w / 2.0
 
-        pen = gc.CreatePen(wx.GraphicsPenInfo(color).Width(self._ARC_WIDTH).Cap(wx.CAP_ROUND))
-        gc.SetPen(pen)
-        gc.StrokePath(path)
+        # Card body (dark slate gradient)
+        card_brush = gc.CreateLinearGradientBrush(
+            0, 0, 0, h,
+            wx.Colour(30, 41, 59),
+            wx.Colour(15, 23, 42),
+        )
+        gc.SetBrush(card_brush)
+        gc.SetPen(gc.CreatePen(wx.GraphicsPenInfo(wx.Colour(56, 189, 248, 160)).Width(1.5)))
+        card_path = gc.CreatePath()
+        card_path.AddRoundedRectangle(1, 1, w - 2, h - 2, 16)
+        gc.FillPath(card_path)
+        gc.StrokePath(card_path)
+
+        # Top edge electric cyan accent line
+        accent_pen = gc.CreatePen(wx.GraphicsPenInfo(wx.Colour(56, 189, 248, 230)).Width(2))
+        gc.SetPen(accent_pen)
+        gc.StrokeLine(24, 2, w - 24, 2)
+
+        # Dual-ring Cyber Spinner
+        spinner_y = 54
+        r_outer = 25
+        track_pen = gc.CreatePen(wx.GraphicsPenInfo(wx.Colour(51, 65, 85, 180)).Width(4).Cap(wx.CAP_ROUND))
+        gc.SetPen(track_pen)
+        track_path = gc.CreatePath()
+        track_path.AddArc(cx, spinner_y, r_outer, 0, 2 * math.pi, True)
+        gc.StrokePath(track_path)
+
+        # Outer electric cyan arc
+        arc_pen = gc.CreatePen(wx.GraphicsPenInfo(wx.Colour(56, 189, 248, 255)).Width(4).Cap(wx.CAP_ROUND))
+        gc.SetPen(arc_pen)
+        arc_path = gc.CreatePath()
+        a1 = math.radians(self._angle)
+        a2 = math.radians(self._angle + 270)
+        arc_path.AddArc(cx, spinner_y, r_outer, a1, a2, True)
+        gc.StrokePath(arc_path)
+
+        # Inner purple accent counter-rotating arc
+        inner_pen = gc.CreatePen(wx.GraphicsPenInfo(wx.Colour(168, 85, 247, 240)).Width(3).Cap(wx.CAP_ROUND))
+        gc.SetPen(inner_pen)
+        inner_path = gc.CreatePath()
+        ia1 = math.radians(self._inner_angle)
+        ia2 = math.radians(self._inner_angle + 210)
+        inner_path.AddArc(cx, spinner_y, 14, ia1, ia2, True)
+        gc.StrokePath(inner_path)
+
+        # Pulsing center dot
+        pulse_r = 3.0 + 0.8 * math.sin(self._tick_count * 0.2)
+        gc.SetBrush(gc.CreateBrush(wx.Brush(wx.Colour(56, 189, 248, 220))))
+        gc.SetPen(wx.NullPen)
+        gc.DrawEllipse(cx - pulse_r, spinner_y - pulse_r, pulse_r * 2, pulse_r * 2)
+
+        # Typography - Title
+        font_title = wx.Font(11, wx.FONTFAMILY_SWISS, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_BOLD)
+        gc.SetFont(font_title, wx.Colour(248, 250, 252))
+        tw, th = gc.GetTextExtent(self._title)
+        gc.DrawText(self._title, cx - tw / 2.0, 98)
+
+        # Typography - Subtitle
+        font_sub = wx.Font(9, wx.FONTFAMILY_SWISS, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_NORMAL)
+        gc.SetFont(font_sub, wx.Colour(148, 163, 184))
+        sw, sh = gc.GetTextExtent(self._subtitle)
+        gc.DrawText(self._subtitle, cx - sw / 2.0, 128)
+
+        # Animated activity bar
+        bar_w = 260
+        bar_x = cx - bar_w / 2.0
+        bar_y = 168
+        gc.SetBrush(gc.CreateBrush(wx.Brush(wx.Colour(51, 65, 85, 160))))
+        bar_path = gc.CreatePath()
+        bar_path.AddRoundedRectangle(bar_x, bar_y, bar_w, 4, 2)
+        gc.FillPath(bar_path)
+
+        # Bar pulse
+        pulse_len = 70
+        cycle = bar_w + pulse_len
+        pos = (self._tick_count * 4) % cycle - pulse_len
+        px1 = max(bar_x, bar_x + pos)
+        px2 = min(bar_x + bar_w, bar_x + pos + pulse_len)
+        if px2 > px1:
+            p_brush = gc.CreateLinearGradientBrush(
+                px1, bar_y, px2, bar_y,
+                wx.Colour(56, 189, 248, 80),
+                wx.Colour(56, 189, 248, 255),
+            )
+            gc.SetBrush(p_brush)
+            p_path = gc.CreatePath()
+            p_path.AddRoundedRectangle(px1, bar_y, px2 - px1, 4, 2)
+            gc.FillPath(p_path)
 
     def _on_paint_classic(self, dc):
-        """Fallback for environments without GraphicsContext."""
         w, h = self.GetClientSize()
-        bg = wx.SystemSettings.GetColour(wx.SYS_COLOUR_WINDOW)
-        lum = (bg.Red() * 299 + bg.Green() * 587 + bg.Blue() * 114) // 1000
-        grey = 200 if lum < 128 else 80
-        dc.SetPen(wx.Pen(wx.Colour(grey, grey, grey), self._ARC_WIDTH))
+        dc.SetBrush(wx.Brush(wx.Colour(30, 41, 59)))
+        dc.SetPen(wx.Pen(wx.Colour(56, 189, 248), 2))
+        dc.DrawRoundedRectangle(1, 1, w - 2, h - 2, 12)
+        dc.SetTextForeground(wx.Colour(248, 250, 252))
+        dc.DrawLabel(self._title, wx.Rect(0, 40, w, 30), wx.ALIGN_CENTER)
+        dc.SetTextForeground(wx.Colour(148, 163, 184))
+        dc.DrawLabel(self._subtitle, wx.Rect(0, 80, w, 30), wx.ALIGN_CENTER)
 
-        cx, cy = w / 2.0, h / 2.0
-        r = self._ARC_RADIUS
-        for i in range(self._SEGMENTS):
-            frac = i / self._SEGMENTS
-            t1 = self._angle + frac * self._ARC_SWEEP
-            t2 = self._angle + (i + 1) / self._SEGMENTS * self._ARC_SWEEP
-            a1, a2 = math.radians(t1), math.radians(t2)
-            dc.DrawLine(
-                int(cx + r * math.cos(a1)),
-                int(cy + r * math.sin(a1)),
-                int(cx + r * math.cos(a2)),
-                int(cy + r * math.sin(a2)),
-            )
+
+# Alias for backwards compatibility
+_SpinnerOverlay = _ModernBusyPopup
 
 
 class JLCImportDialog(wx.Dialog):
     def __init__(self, parent, board, project_dir=None, kicad_version=None, global_lib_dir="", on_close=None):
-        super().__init__(parent, title="JLCImport", size=(1200, 800), style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER)
+        super().__init__(
+            parent,
+            title="JLCImport",
+            size=(1200, 800),
+            style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER | wx.MINIMIZE_BOX | wx.MAXIMIZE_BOX,
+        )
         self.board = board
         self._project_dir = project_dir  # Used when board is None (standalone mode)
         self._kicad_version = kicad_version or DEFAULT_KICAD_VERSION
@@ -1381,9 +1483,26 @@ class JLCImportDialog(wx.Dialog):
         self._detail_page = 0  # 0=photo, 1=symbol, 2=footprint
         self._symbol_request_id = 0
         self._cached_uuids = None  # cached from SVG preview for reuse during import
+        self._pending_ipc_action = "import"
+        self._matched_footprint_ref = ""
+        self._ipc_conn = get_ipc_connection()
         self._init_ui()
         self.Centre()
         self.Bind(wx.EVT_CLOSE, self._on_close)
+
+        # Set window icon bundle
+        try:
+            from .gui.tray import get_app_icon_bundle
+
+            bundle = get_app_icon_bundle()
+            if bundle.GetIconCount() > 0:
+                self.SetIcons(bundle)
+        except Exception:
+            pass
+
+        self._ipc_heartbeat_timer = wx.Timer(self)
+        self.Bind(wx.EVT_TIMER, self._on_ipc_heartbeat, self._ipc_heartbeat_timer)
+        self._ipc_heartbeat_timer.Start(4000)
 
     def _on_close(self, event):
         if self._closing:
@@ -1407,11 +1526,15 @@ class JLCImportDialog(wx.Dialog):
                 return
         self._closing = True
         # Stop all timers to prevent callbacks on destroyed widgets
+        if hasattr(self, "_ipc_heartbeat_timer") and self._ipc_heartbeat_timer.IsRunning():
+            self._ipc_heartbeat_timer.Stop()
         self._stop_search_pulse()
         self._stop_skeleton()
         self._stop_gallery_skeleton()
-        self._busy_overlay.dismiss()
-        self._search_overlay.dismiss()
+        if getattr(self, "_busy_overlay", None):
+            self._busy_overlay.dismiss()
+        if getattr(self, "_search_overlay", None):
+            self._search_overlay.dismiss()
         self._category_popup.Dismiss()
         # Invalidate all in-flight background requests so their CallAfter
         # callbacks will no-op when they check the request ID
@@ -1531,33 +1654,48 @@ class JLCImportDialog(wx.Dialog):
         self._sort_col = -1
         self._sort_ascending = True
         self._imported_ids = set()
-        vbox.Add(self.results_list, 2, wx.EXPAND | wx.LEFT | wx.RIGHT, 5)
+        self._imported_components = {}
+        vbox.Add(self.results_list, 1, wx.EXPAND | wx.LEFT | wx.RIGHT, 5)
 
         # --- Detail panel (shown on selection) ---
+        self._detail_preview_size = 220
+        psz = self._detail_preview_size
         self._detail_box = wx.BoxSizer(wx.HORIZONTAL)
 
-        # Image on left (click to zoom) with page indicator below
-        image_col = wx.BoxSizer(wx.VERTICAL)
-        self.detail_image = wx.StaticBitmap(panel, size=(160, 160))
-        self.detail_image.SetMinSize((160, 160))
-        self.detail_image.SetCursor(wx.Cursor(wx.CURSOR_MAGNIFIER))
-        self.detail_image.Bind(wx.EVT_LEFT_DOWN, self._on_image_click)
-        self._full_image_data = None
-        image_col.Add(self.detail_image, 0)
-        self._page_indicator = _PageIndicator(panel, on_page_change=self._on_page_change)
-        image_col.Add(self._page_indicator, 0, wx.ALIGN_CENTER_HORIZONTAL | wx.TOP, 2)
-        self._detail_box.Add(image_col, 0, wx.ALL, 5)
+        # Three side-by-side preview tiles on the left: Photo | Symbol | Footprint
+        previews_sizer = wx.BoxSizer(wx.HORIZONTAL)
+        caption_font = panel.GetFont()
+        caption_font.SetPointSize(max(caption_font.GetPointSize() - 1, 8))
 
-        # Info on right
+        def _make_preview_tile(caption: str, page_idx: int) -> wx.StaticBitmap:
+            col = wx.BoxSizer(wx.VERTICAL)
+            bmp_ctrl = wx.StaticBitmap(panel, size=(psz, psz))
+            bmp_ctrl.SetMinSize((psz, psz))
+            bmp_ctrl.SetCursor(wx.Cursor(wx.CURSOR_MAGNIFIER))
+            bmp_ctrl.Bind(wx.EVT_LEFT_DOWN, lambda evt, p=page_idx: self._on_image_click(evt, page=p))
+            col.Add(bmp_ctrl, 0)
+            lbl = wx.StaticText(panel, label=caption)
+            lbl.SetFont(caption_font)
+            lbl.SetForegroundColour(wx.Colour(120, 120, 120))
+            col.Add(lbl, 0, wx.ALIGN_CENTER_HORIZONTAL | wx.TOP, 2)
+            previews_sizer.Add(col, 0, wx.RIGHT, 8)
+            return bmp_ctrl
+
+        self.detail_image = _make_preview_tile("实物图", 0)
+        self.detail_symbol_image = _make_preview_tile("原理图符号", 1)
+        self.detail_footprint_image = _make_preview_tile("PCB 封装", 2)
+        self._full_image_data = None
+        self._detail_box.Add(previews_sizer, 0, wx.ALL, 5)
+
+        # Compact info panel on the right
         info_sizer = wx.BoxSizer(wx.VERTICAL)
-        detail_grid = wx.FlexGridSizer(cols=4, hgap=10, vgap=4)
+        detail_grid = wx.FlexGridSizer(cols=2, hgap=8, vgap=3)
         detail_grid.AddGrowableCol(1)
-        detail_grid.AddGrowableCol(3)
 
         bold_font = panel.GetFont().Bold()
         bg = panel.GetBackgroundColour()
 
-        def _info_field(label: str, expand: bool = False) -> wx.TextCtrl:
+        def _info_field(label: str, expand: bool = True) -> wx.TextCtrl:
             """Read-only field that looks like a bold label but is selectable/copyable."""
             detail_grid.Add(wx.StaticText(panel, label=label), 0, wx.ALIGN_RIGHT | wx.ALIGN_CENTER_VERTICAL)
             ctrl = wx.TextCtrl(panel, value="", style=wx.TE_READONLY | wx.BORDER_NONE | wx.TE_NOHIDESEL)
@@ -1566,10 +1704,10 @@ class JLCImportDialog(wx.Dialog):
             detail_grid.Add(ctrl, 1 if expand else 0, (wx.EXPAND if expand else 0) | wx.ALIGN_CENTER_VERTICAL)
             return ctrl
 
-        self.detail_part = _info_field("Part", expand=True)
-        self.detail_lcsc = _info_field("LCSC", expand=True)
-        self.detail_brand = _info_field("Brand", expand=True)
-        self.detail_package = _info_field("Package", expand=True)
+        self.detail_part = _info_field("Part")
+        self.detail_lcsc = _info_field("LCSC")
+        self.detail_brand = _info_field("Brand")
+        self.detail_package = _info_field("Package")
         self.detail_price = _info_field("Price")
         self.detail_stock = _info_field("Stock")
 
@@ -1578,29 +1716,153 @@ class JLCImportDialog(wx.Dialog):
         self.detail_desc = wx.TextCtrl(
             panel, style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_NO_VSCROLL | wx.BORDER_NONE
         )
-        self.detail_desc.SetMinSize((-1, 48))
+        self.detail_desc.SetMinSize((-1, 44))
+        self.detail_desc.SetBackgroundColour(bg)
+        self._detail_default_fg = self.detail_desc.GetForegroundColour()
+        self._detail_muted_fg = wx.Colour(145, 150, 160)
         info_sizer.Add(self.detail_desc, 1, wx.EXPAND | wx.BOTTOM, 4)
 
         btn_sizer = wx.BoxSizer(wx.HORIZONTAL)
-        self.detail_import_btn = wx.Button(panel, label="Import")
-        self.detail_import_btn.Bind(wx.EVT_BUTTON, self._on_import)
-        self.detail_import_btn.Disable()
-        btn_sizer.Add(self.detail_import_btn, 0, wx.RIGHT, 5)
         self.detail_datasheet_btn = wx.Button(panel, label="Datasheet")
         self.detail_datasheet_btn.Bind(wx.EVT_BUTTON, self._on_datasheet)
         self.detail_datasheet_btn.Disable()
-        btn_sizer.Add(self.detail_datasheet_btn, 0, wx.RIGHT, 5)
-        self.detail_lcsc_btn = wx.Button(panel, label="LCSC Page")
-        self.detail_lcsc_btn.Bind(wx.EVT_BUTTON, self._on_lcsc_page)
-        self.detail_lcsc_btn.Disable()
-        btn_sizer.Add(self.detail_lcsc_btn, 0)
+        btn_sizer.Add(self.detail_datasheet_btn, 0)
         self._datasheet_url = ""
-        self._lcsc_page_url = ""
         info_sizer.Add(btn_sizer, 0)
 
         self._detail_box.Add(info_sizer, 1, wx.EXPAND | wx.ALL, 5)
 
         vbox.Add(self._detail_box, 0, wx.EXPAND | wx.ALL, 5)
+
+        # Populate clean empty-state preview cards and placeholders on initial open
+        self._set_empty_detail_visuals()
+
+        # --- Home Placement & 3D Options Section ---
+        opt_box = wx.StaticBoxSizer(wx.VERTICAL, panel, "设置")
+
+        # Row 1: Component properties: Value, Manufacturer, Keywords, Description, [More...]
+        row_1 = wx.BoxSizer(wx.HORIZONTAL)
+        row_1.Add(wx.StaticText(panel, label="元件值:"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 4)
+        self.opt_value = wx.TextCtrl(panel, size=(120, -1))
+        self.opt_value.SetToolTip("元件标称值（例如 10k、100nF、STM32F103C8T6 等，原理图与BOM显示的数值）")
+        row_1.Add(self.opt_value, 0, wx.ALIGN_CENTER_VERTICAL)
+
+        row_1.AddStretchSpacer(1)
+
+        row_1.Add(wx.StaticText(panel, label="厂商:"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 4)
+        self.opt_manufacturer = wx.TextCtrl(panel, size=(140, -1))
+        self.opt_manufacturer.SetToolTip("生产制造厂商（例如 STMicroelectronics、TI、UNI-ROYAL 等）")
+        row_1.Add(self.opt_manufacturer, 0, wx.ALIGN_CENTER_VERTICAL)
+
+        row_1.AddStretchSpacer(1)
+
+        row_1.Add(wx.StaticText(panel, label="关键字:"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 4)
+        self.opt_keywords = wx.TextCtrl(panel, size=(130, -1))
+        self.opt_keywords.SetToolTip("元器件检索关键字（如封装分类、特性词）")
+        row_1.Add(self.opt_keywords, 0, wx.ALIGN_CENTER_VERTICAL)
+
+        row_1.AddStretchSpacer(1)
+
+        row_1.Add(wx.StaticText(panel, label="描述:"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 4)
+        self.opt_desc = wx.TextCtrl(panel, size=(220, -1))
+        self.opt_desc.SetToolTip("元器件功能描述（写入原理图符号的 Description 属性）")
+        row_1.Add(self.opt_desc, 0, wx.ALIGN_CENTER_VERTICAL)
+
+        row_1.AddStretchSpacer(1)
+
+        self.btn_more_metadata = wx.Button(panel, label="更多属性…", style=wx.BU_EXACTFIT)
+        self.btn_more_metadata.SetToolTip("打开高级属性编辑对话框，编辑元件所有扩展字段")
+        self.btn_more_metadata.Bind(wx.EVT_BUTTON, self._on_open_metadata_dialog)
+        row_1.Add(self.btn_more_metadata, 0, wx.ALIGN_CENTER_VERTICAL)
+
+        opt_box.Add(row_1, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.TOP, 4)
+
+        # Row 2: EasyEDA 封装: ... 使用官方封装: ... 3D 格式: ... 3D 模型名: ...
+        row_2 = wx.BoxSizer(wx.HORIZONTAL)
+        self.opt_fp_import = wx.RadioButton(panel, label="EasyEDA 封装:", style=wx.RB_GROUP)
+        self.opt_fp_import.Bind(wx.EVT_RADIOBUTTON, self._on_home_fp_mode_change)
+        row_2.Add(self.opt_fp_import, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 4)
+        self.opt_fp_name = wx.TextCtrl(panel, size=(140, -1))
+        self.opt_fp_name.SetToolTip("封装名称 (.kicad_mod)")
+        row_2.Add(self.opt_fp_name, 0, wx.ALIGN_CENTER_VERTICAL)
+
+        row_2.AddStretchSpacer(1)
+
+        self.opt_fp_kicad = wx.RadioButton(panel, label="使用官方封装:")
+        self.opt_fp_kicad.Bind(wx.EVT_RADIOBUTTON, self._on_home_fp_mode_change)
+        row_2.Add(self.opt_fp_kicad, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 4)
+        self.opt_kicad_ref_label = wx.StaticText(panel, label="(未匹配/未选择)", style=wx.ST_ELLIPSIZE_START)
+        self.opt_kicad_ref_label.SetMinSize((150, -1))
+        row_2.Add(self.opt_kicad_ref_label, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 4)
+        self.opt_browse_fp_btn = wx.Button(panel, label="浏览…", style=wx.BU_EXACTFIT)
+        self.opt_browse_fp_btn.Bind(wx.EVT_BUTTON, self._on_home_browse_footprint)
+        row_2.Add(self.opt_browse_fp_btn, 0, wx.ALIGN_CENTER_VERTICAL)
+
+        row_2.AddStretchSpacer(1)
+
+        row_2.Add(wx.StaticText(panel, label="3D 格式:"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 4)
+        self.opt_model_format = wx.Choice(panel, choices=["Prefer WRL", "Prefer STEP", "Both (STEP+WRL)"])
+        self.opt_model_format.SetSelection(1)
+        row_2.Add(self.opt_model_format, 0, wx.ALIGN_CENTER_VERTICAL)
+
+        row_2.AddStretchSpacer(1)
+
+        row_2.Add(wx.StaticText(panel, label="3D 模型名:"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 4)
+        self.opt_model_name = wx.TextCtrl(panel, size=(180, -1))
+        self.opt_model_name.SetToolTip("下载的 3D 模型文件名 (.step / .wrl)")
+        row_2.Add(self.opt_model_name, 0, wx.ALIGN_CENTER_VERTICAL)
+
+        opt_box.Add(row_2, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.TOP, 6)
+
+        # Row 3: Action Buttons (醒目放置三按钮)
+        row_action = wx.BoxSizer(wx.HORIZONTAL)
+        btn_action_font = panel.GetFont()
+        btn_action_font.SetWeight(wx.FONTWEIGHT_BOLD)
+
+        self.btn_place_sch = wx.Button(panel, label="放置到原理图", size=(-1, 34))
+        self.btn_place_sch.SetFont(btn_action_font)
+        self.btn_place_sch.SetToolTip(
+            "【放置到原理图】\n"
+            "已提取符号并写入剪贴板。\n"
+            "点击后将自动切换至原理图窗口，在画布上直接按【Ctrl+V】即可将符号挂在光标上点击放置。"
+        )
+        self.btn_place_sch.Bind(wx.EVT_BUTTON, self._on_place_schematic)
+        self.btn_place_sch.Disable()
+        row_action.Add(self.btn_place_sch, 0, wx.RIGHT, 24)
+
+        self.btn_place_pcb = wx.Button(panel, label="放置到 PCB", size=(-1, 34))
+        self.btn_place_pcb.SetFont(btn_action_font)
+        self.btn_place_pcb.SetToolTip(
+            "【放置到 PCB】\n"
+            "通过 IPC 注入封装并切换至 PCB 编辑器。\n"
+            "若外部环境未直连，已同步复制到剪贴板，在 PCB 编辑器中按【Ctrl+V】亦可吸附光标放置。"
+        )
+        self.btn_place_pcb.Bind(wx.EVT_BUTTON, self._on_place_pcb)
+        self.btn_place_pcb.Disable()
+        row_action.Add(self.btn_place_pcb, 0, wx.RIGHT, 24)
+
+        self.detail_import_btn = wx.Button(panel, label="导入到库", size=(-1, 34))
+        self.detail_import_btn.SetFont(btn_action_font)
+        self.detail_import_btn.SetToolTip("仅下载保存至库表，不改动当前图纸画布")
+        self.detail_import_btn.Bind(wx.EVT_BUTTON, self._on_import)
+        self.detail_import_btn.Disable()
+        row_action.Add(self.detail_import_btn, 0)
+
+        row_action.AddStretchSpacer(1)
+        self.chk_auto_minimize = wx.CheckBox(panel, label="放置后自动最小化")
+        self.chk_auto_minimize.SetToolTip(
+            "【放置后自动最小化】\n"
+            "勾选：点击【放置到 PCB】后自动将插件窗口最小化到任务栏以避让 PCB 画布。\n"
+            "未勾选：窗口保持常驻在屏幕上。\n"
+            "随时可点击任务栏或 KiCad 顶部工具栏插件图标一键恢复窗口。"
+        )
+        saved_auto_min = load_config().get("auto_minimize_on_place", True)
+        self.chk_auto_minimize.SetValue(saved_auto_min)
+        self.chk_auto_minimize.Bind(wx.EVT_CHECKBOX, self._on_auto_minimize_change)
+        row_action.Add(self.chk_auto_minimize, 0, wx.ALIGN_CENTER_VERTICAL)
+
+        opt_box.Add(row_action, 0, wx.EXPAND | wx.ALL, 6)
+        vbox.Add(opt_box, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 5)
 
         # --- Import section ---
         import_box = wx.StaticBoxSizer(wx.VERTICAL, panel, "Destination")
@@ -1625,56 +1887,76 @@ class JLCImportDialog(wx.Dialog):
         self.dest_project = wx.RadioButton(panel, label="Project", style=wx.RB_GROUP)
         self.dest_project.Bind(wx.EVT_RADIOBUTTON, self._on_dest_change)
         proj_row.Add(self.dest_project, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 5)
-        proj_path_label = wx.StaticText(panel, label=project_dir or "(no board open)")
+        proj_path_label = wx.StaticText(panel, label=self._truncate_path(project_dir, 100) if project_dir else "(no board open)")
         proj_path_label.SetFont(bold_font)
         proj_row.Add(proj_path_label, 0, wx.ALIGN_CENTER_VERTICAL)
-        import_box.Add(proj_row, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.TOP, 5)
+        import_box.Add(proj_row, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.TOP, 4)
 
-        # Row 2: Global destination | Browse | Reset
+        # Row 2: Global destination | Browse | Reset | Library name | KiCad version | Settings | IPC
         global_row = wx.BoxSizer(wx.HORIZONTAL)
         self.dest_global = wx.RadioButton(panel, label="Global")
         self.dest_global.Bind(wx.EVT_RADIOBUTTON, self._on_dest_change)
-        global_row.Add(self.dest_global, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 5)
-        self._global_path_label = wx.StaticText(panel, label=self._truncate_path(global_dir))
+        global_row.Add(self.dest_global, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 4)
+        self._global_path_label = wx.StaticText(panel, label=self._truncate_path(global_dir, 100))
         self._global_path_label.SetFont(bold_font)
         self._global_path_label.SetToolTip(global_dir)
         global_row.Add(self._global_path_label, 0, wx.ALIGN_CENTER_VERTICAL)
         self._global_browse_btn = wx.Button(panel, label="...", style=wx.BU_EXACTFIT)
         self._global_browse_btn.Bind(wx.EVT_BUTTON, self._on_global_browse)
-        global_row.Add(self._global_browse_btn, 0, wx.ALIGN_CENTER_VERTICAL | wx.LEFT, 5)
+        global_row.Add(self._global_browse_btn, 0, wx.ALIGN_CENTER_VERTICAL | wx.LEFT, 4)
         self._global_reset_btn = wx.Button(panel, label="\u2715", style=wx.BU_EXACTFIT)
         self._global_reset_btn.Bind(wx.EVT_BUTTON, self._on_global_reset)
         global_row.Add(self._global_reset_btn, 0, wx.ALIGN_CENTER_VERTICAL | wx.LEFT, 2)
-        import_box.Add(global_row, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.TOP, 5)
 
         _config = load_config()
         self._apply_saved_destination(project_dir, _config)
 
-        # Row 3: Library name | KiCad version
-        lib_name_sizer = wx.BoxSizer(wx.HORIZONTAL)
-        lib_name_sizer.Add(wx.StaticText(panel, label="Library"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 5)
+        global_row.AddStretchSpacer(1)
+
+        # Library name (in English matching Global) & KiCad version
+        global_row.Add(wx.StaticText(panel, label="Library:"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 4)
         self._lib_name = _config.get("lib_name", "JLCImport")
-        self.lib_name_input = wx.TextCtrl(panel, size=(120, -1), value=self._lib_name)
+        self.lib_name_input = wx.TextCtrl(panel, size=(110, -1), value=self._lib_name)
+        self.lib_name_input.SetToolTip("导入的目标库名称 (默认为 JLCImport)")
         self.lib_name_input.Bind(wx.EVT_KILL_FOCUS, self._on_lib_name_change)
-        lib_name_sizer.Add(self.lib_name_input, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 15)
-        self._version_label = wx.StaticText(panel, label="KiCad")
-        lib_name_sizer.Add(self._version_label, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 5)
+        global_row.Add(self.lib_name_input, 0, wx.ALIGN_CENTER_VERTICAL)
+
+        global_row.AddStretchSpacer(1)
+
+        self._version_label = wx.StaticText(panel, label="KiCad:")
+        global_row.Add(self._version_label, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 4)
         self._version_labels = [str(v) for v in sorted(SUPPORTED_VERSIONS, reverse=True)]
         self.version_choice = wx.Choice(panel, choices=self._version_labels)
         default_idx = self._version_labels.index(str(self._kicad_version))
         self.version_choice.SetSelection(default_idx)
         self.version_choice.Bind(wx.EVT_CHOICE, self._on_version_change)
-        lib_name_sizer.Add(self.version_choice, 0, wx.ALIGN_CENTER_VERTICAL)
-        import_box.Add(lib_name_sizer, 0, wx.ALL, 5)
+        global_row.Add(self.version_choice, 0, wx.ALIGN_CENTER_VERTICAL)
+
+        global_row.AddStretchSpacer(1)
+
+        # 库与环境变量设置 (Configure Paths...)
+        self.btn_settings = wx.Button(panel, label="Configure Paths...", size=(-1, 28))
+        self.btn_settings.SetToolTip("配置全局库路径及 KICAD_JLC_DIR / KICAD_JLC_3D_DIR 环境变量映射")
+        self.btn_settings.Bind(wx.EVT_BUTTON, self._on_open_settings)
+        global_row.Add(self.btn_settings, 0, wx.ALIGN_CENTER_VERTICAL)
+
+        global_row.AddStretchSpacer(1)
+
+        # IPC Status Indicator & Refresh
+        self.ipc_status_indicator = wx.StaticText(panel, label="KiCad IPC: 检测中…")
+        global_row.Add(self.ipc_status_indicator, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 4)
+        btn_refresh_ipc = wx.Button(panel, label="🔄", style=wx.BU_EXACTFIT)
+        btn_refresh_ipc.SetToolTip("刷新 KiCad IPC 连接状态")
+        btn_refresh_ipc.Bind(wx.EVT_BUTTON, self._on_click_refresh_ipc)
+        global_row.Add(btn_refresh_ipc, 0, wx.ALIGN_CENTER_VERTICAL)
+
+        import_box.Add(global_row, 0, wx.EXPAND | wx.ALL, 5)
         self._update_version_visibility()
 
         vbox.Add(import_box, 0, wx.EXPAND | wx.ALL, 5)
 
-        # --- Status log ---
-        self.status_text = wx.TextCtrl(panel, style=wx.TE_MULTILINE | wx.TE_READONLY | wx.HSCROLL)
-        self.status_text.SetFont(wx.Font(9, wx.FONTFAMILY_TELETYPE, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_NORMAL))
-        self.status_text.SetMinSize((-1, 60))
-        vbox.Add(self.status_text, 1, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 5)
+        # Bottom status log box removed per request
+        self.status_text = None
 
         panel.SetSizer(vbox)
 
@@ -1686,9 +1968,22 @@ class JLCImportDialog(wx.Dialog):
         self._gallery_panel.Hide()
         gbox = wx.BoxSizer(wx.VERTICAL)
 
+        # Top header bar with current preview title and explicit Close button
+        gallery_top = wx.BoxSizer(wx.HORIZONTAL)
+        self._gallery_title = wx.StaticText(self._gallery_panel, label="实物图 (1/3)")
+        title_font = self._gallery_title.GetFont().Bold()
+        self._gallery_title.SetFont(title_font)
+        gallery_top.Add(self._gallery_title, 0, wx.ALIGN_CENTER_VERTICAL)
+        gallery_top.AddStretchSpacer(1)
+        self._gallery_close_btn = wx.Button(self._gallery_panel, label="✕ 关闭预览", style=wx.BU_EXACTFIT)
+        self._gallery_close_btn.Bind(wx.EVT_BUTTON, self._on_gallery_close)
+        gallery_top.Add(self._gallery_close_btn, 0, wx.ALIGN_CENTER_VERTICAL)
+        gbox.Add(gallery_top, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.TOP, 8)
+
         # Navigation row: [<] image+dots [>]
         nav_sizer = wx.BoxSizer(wx.HORIZONTAL)
         self._gallery_prev = wx.Button(self._gallery_panel, label="\u25c0", style=wx.BU_EXACTFIT)
+        self._gallery_prev.SetToolTip("上一张预览图 (实物图 / 原理图符号 / PCB 封装)")
         self._gallery_prev.Bind(wx.EVT_BUTTON, self._on_gallery_prev)
         nav_sizer.Add(self._gallery_prev, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 5)
 
@@ -1699,10 +1994,11 @@ class JLCImportDialog(wx.Dialog):
         self._gallery_image.Bind(wx.EVT_LEFT_DOWN, self._on_gallery_close)
         img_stack.Add(self._gallery_image, 0, wx.ALIGN_CENTER_HORIZONTAL)
         self._gallery_page_indicator = _PageIndicator(self._gallery_panel, on_page_change=self._on_gallery_page_change)
-        img_stack.Add(self._gallery_page_indicator, 0, wx.ALIGN_CENTER_HORIZONTAL | wx.TOP, 2)
+        img_stack.Add(self._gallery_page_indicator, 0, wx.ALIGN_CENTER_HORIZONTAL | wx.TOP, 4)
         nav_sizer.Add(img_stack, 1, wx.ALIGN_CENTER_VERTICAL)
 
         self._gallery_next = wx.Button(self._gallery_panel, label="\u25b6", style=wx.BU_EXACTFIT)
+        self._gallery_next.SetToolTip("下一张预览图 (实物图 / 原理图符号 / PCB 封装)")
         self._gallery_next.Bind(wx.EVT_BUTTON, self._on_gallery_next)
         nav_sizer.Add(self._gallery_next, 0, wx.ALIGN_CENTER_VERTICAL | wx.LEFT, 5)
 
@@ -1727,9 +2023,15 @@ class JLCImportDialog(wx.Dialog):
         # Escape key to close gallery
         self.Bind(wx.EVT_CHAR_HOOK, self._on_key)
 
-        # Spinner overlays (children of the main panel, transparent background)
-        self._busy_overlay = _SpinnerOverlay(panel)
-        self._search_overlay = _SpinnerOverlay(panel, target=self.results_list)
+        # Modern double-buffered busy popup
+        self._busy_overlay = _ModernBusyPopup(self)
+        self._search_overlay = None
+        wx.CallAfter(self._refresh_ipc_status)
+
+    def _on_auto_minimize_change(self, event):
+        config = load_config()
+        config["auto_minimize_on_place"] = self.chk_auto_minimize.GetValue()
+        save_config(config)
 
     def _get_project_dir(self) -> str:
         if self.board:
@@ -1739,6 +2041,18 @@ class JLCImportDialog(wx.Dialog):
         # Standalone mode: use provided project_dir
         if self._project_dir:
             return self._project_dir
+        # Auto-detect from active KiCad instance via IPC
+        try:
+            from .ipc.connection import get_active_project_dir
+
+            detected = get_active_project_dir()
+            if detected:
+                self._project_dir = detected
+                if hasattr(self, "dest_project") and not self.dest_project.IsEnabled():
+                    self.dest_project.Enable()
+                return detected
+        except Exception:
+            pass
         return ""
 
     def _apply_saved_destination(self, project_dir: str, config=None):
@@ -1755,7 +2069,7 @@ class JLCImportDialog(wx.Dialog):
             self.dest_project.SetValue(True)
 
     @staticmethod
-    def _truncate_path(path: str, max_len: int = 50) -> str:
+    def _truncate_path(path: str, max_len: int = 100) -> str:
         """Truncate a path with a middle ellipsis if it exceeds *max_len*."""
         if len(path) <= max_len:
             return path
@@ -1835,7 +2149,9 @@ class JLCImportDialog(wx.Dialog):
     def _log(self, msg: str):
         if self._closing:
             return
-        self.status_text.AppendText(msg + "\n")
+        logger.info(msg)
+        if self.status_text:
+            self.status_text.AppendText(msg + "\n")
 
     def _handle_ssl_cert_error(self):
         """Show a one-time SSL warning and enable unverified HTTPS."""
@@ -1931,13 +2247,13 @@ class JLCImportDialog(wx.Dialog):
         self.package_choice.Set(["All"])
         self.package_choice.SetSelection(0)
         self.results_count_label.SetLabel("")
-        self.status_text.Clear()
+        if self.status_text:
+            self.status_text.Clear()
         self._log(f'Searching for "{keyword}"...')
 
         self._search_request_id += 1
         request_id = self._search_request_id
         self._start_search_pulse()
-        self._search_overlay.show()
         search_func = self._get_search_func()
         threading.Thread(
             target=self._fetch_search_results,
@@ -1958,7 +2274,6 @@ class JLCImportDialog(wx.Dialog):
         self._search_request_id += 1
         request_id = self._search_request_id
         self._start_search_pulse()
-        self._search_overlay.show()
         search_func = self._get_search_func()
         threading.Thread(
             target=self._fetch_search_results,
@@ -2011,7 +2326,6 @@ class JLCImportDialog(wx.Dialog):
         if request_id != self._search_request_id:
             return
         self._stop_search_pulse()
-        self._search_overlay.dismiss()
 
         results = result["results"]
         has_more = len(results) >= page_size
@@ -2043,7 +2357,6 @@ class JLCImportDialog(wx.Dialog):
         if request_id != self._search_request_id:
             return
         self._stop_search_pulse()
-        self._search_overlay.dismiss()
         self._log(msg)
 
     def _on_col_click(self, event):
@@ -2088,25 +2401,60 @@ class JLCImportDialog(wx.Dialog):
             col.SetText(label)
             self.results_list.SetColumn(i, col)
 
-    def _refresh_imported_ids(self):
-        """Scan the symbol library for the currently selected destination."""
-
-        self._imported_ids = set()
-        lib_name = self._lib_name
+    def _resolve_target_lib_dir(self) -> str:
+        """Resolve the active library directory (falling back to global dir when no project is open)."""
         if self.dest_global.GetValue():
-            lib_dir = self._global_lib_dir
-        else:
-            lib_dir = self._get_project_dir()
+            return self._global_lib_dir
+        proj_dir = self._get_project_dir()
+        return proj_dir or self._global_lib_dir
+
+    def _scan_sym_lib_for_imported(self, lib_dir: str, lib_name: str):
+        """Parse top-level symbols from a .kicad_sym file and record LCSC -> symbol/footprint metadata."""
         if not lib_dir:
             return
         p = os.path.join(lib_dir, f"{lib_name}.kicad_sym")
-        if os.path.exists(p):
-            try:
-                with open(p, encoding="utf-8") as f:
-                    for match in re.finditer(r'\(property "LCSC" "(C\d+)"', f.read()):
-                        self._imported_ids.add(match.group(1))
-            except Exception:
-                pass
+        if not os.path.exists(p):
+            return
+        try:
+            with open(p, encoding="utf-8") as f:
+                content = f.read()
+        except Exception:
+            return
+
+        # Match top-level symbols (indented by 2 spaces in KiCad .kicad_sym files)
+        sym_starts = list(re.finditer(r'^\t?\s{1,2}\(symbol\s+"([^"]+)"', content, re.MULTILINE))
+        for idx, m in enumerate(sym_starts):
+            sym_name = m.group(1)
+            # Skip sub-unit symbols like Foo_0_1 or Foo_1_1
+            if re.search(r"_\d+_\d+$", sym_name):
+                continue
+            start = m.start()
+            end = sym_starts[idx + 1].start() if idx + 1 < len(sym_starts) else len(content)
+            block = content[start:end]
+            lcsc_m = re.search(r'\(property\s+"LCSC"\s+"(C\d+)"', block)
+            if not lcsc_m:
+                continue
+            lcsc_id = lcsc_m.group(1)
+            self._imported_ids.add(lcsc_id)
+            if lcsc_id not in self._imported_components:
+                fp_m = re.search(r'\(property\s+"Footprint"\s+"([^"]*)"', block)
+                fp_ref = fp_m.group(1) if fp_m else ""
+                self._imported_components[lcsc_id] = {
+                    "sym_name": sym_name,
+                    "footprint_ref": fp_ref,
+                    "lib_dir": lib_dir,
+                }
+
+    def _refresh_imported_ids(self):
+        """Scan the symbol library for the currently selected destination."""
+        self._imported_ids = set()
+        self._imported_components = {}
+        lib_name = self._lib_name
+        primary_dir = self._resolve_target_lib_dir()
+        if primary_dir:
+            self._scan_sym_lib_for_imported(primary_dir, lib_name)
+        if self._global_lib_dir and self._global_lib_dir != primary_dir:
+            self._scan_sym_lib_for_imported(self._global_lib_dir, lib_name)
 
     def _get_min_stock(self) -> int:
         """Return the minimum stock threshold from the dropdown."""
@@ -2203,6 +2551,90 @@ class JLCImportDialog(wx.Dialog):
         else:
             self.results_count_label.SetLabel(f"{shown} of {total}")
 
+    def _make_placeholder_card(self, label: str, icon_kind: str = "photo") -> wx.Bitmap:
+        """Draw a clean rounded placeholder card with a subtle vector icon and hint text."""
+        psz = getattr(self, "_detail_preview_size", 220)
+        bmp = wx.Bitmap(psz, psz)
+        dc = wx.MemoryDC(bmp)
+        bg = self._main_panel.GetBackgroundColour() if hasattr(self, "_main_panel") else wx.Colour(240, 240, 240)
+        dc.SetBackground(wx.Brush(bg))
+        dc.Clear()
+
+        # Soft card fill + 1px border
+        dc.SetPen(wx.Pen(wx.Colour(216, 220, 226), 1))
+        dc.SetBrush(wx.Brush(wx.Colour(248, 249, 251)))
+        dc.DrawRoundedRectangle(1, 1, psz - 2, psz - 2, 8)
+
+        cx, cy = psz // 2, psz // 2 - 12
+        icon_pen = wx.Pen(wx.Colour(185, 192, 202), 2)
+        dc.SetPen(icon_pen)
+        dc.SetBrush(wx.TRANSPARENT_BRUSH)
+
+        if icon_kind == "symbol":
+            # Minimal IC / symbol rectangle with pins
+            bw, bh = 36, 30
+            bx, by = cx - bw // 2, cy - bh // 2
+            dc.DrawRoundedRectangle(bx, by, bw, bh, 3)
+            for dy in (-8, 0, 8):
+                dc.DrawLine(bx - 10, cy + dy, bx, cy + dy)
+                dc.DrawLine(bx + bw, cy + dy, bx + bw + 10, cy + dy)
+        elif icon_kind == "footprint":
+            # Minimal SMD footprint pads + silkscreen outline
+            dc.DrawRoundedRectangle(cx - 14, cy - 16, 28, 32, 3)
+            dc.SetBrush(wx.Brush(wx.Colour(198, 204, 214)))
+            dc.SetPen(wx.TRANSPARENT_PEN)
+            for dy in (-10, 0, 10):
+                dc.DrawRoundedRectangle(cx - 26, cy + dy - 3, 10, 6, 1)
+                dc.DrawRoundedRectangle(cx + 16, cy + dy - 3, 10, 6, 1)
+        else:
+            # Minimal image frame (mountain + sun)
+            rw, rh = 46, 36
+            rx, ry = cx - rw // 2, cy - rh // 2
+            dc.DrawRoundedRectangle(rx, ry, rw, rh, 4)
+            dc.DrawLine(rx + 6, ry + rh - 7, rx + 20, ry + 15)
+            dc.DrawLine(rx + 20, ry + 15, rx + 29, ry + 22)
+            dc.DrawLine(rx + 29, ry + 22, rx + 39, ry + 12)
+            dc.DrawCircle(rx + 33, ry + 9, 3)
+
+        # Centered subtle hint label
+        font = dc.GetFont()
+        font.SetPointSize(9)
+        dc.SetFont(font)
+        dc.SetTextForeground(wx.Colour(155, 162, 172))
+        tw, _ = dc.GetTextExtent(label)
+        dc.DrawText(label, (psz - tw) // 2, cy + 26)
+        dc.SelectObject(wx.NullBitmap)
+        return bmp
+
+    def _set_empty_detail_visuals(self):
+        """Render clean empty-state placeholders for previews and info fields."""
+        muted = getattr(self, "_detail_muted_fg", wx.Colour(145, 150, 160))
+        for ctrl in (
+            self.detail_part,
+            self.detail_lcsc,
+            self.detail_brand,
+            self.detail_package,
+            self.detail_price,
+            self.detail_stock,
+        ):
+            ctrl.SetForegroundColour(muted)
+            ctrl.SetValue("—")
+        self.detail_desc.SetForegroundColour(muted)
+        self.detail_desc.SetValue("搜索并选择上方元器件，即可查看详细参数、符号与封装预览")
+        self.detail_image.SetBitmap(self._make_placeholder_card("选择元件后显示", "photo"))
+        self.detail_symbol_image.SetBitmap(self._make_placeholder_card("选择元件后显示", "symbol"))
+        self.detail_footprint_image.SetBitmap(self._make_placeholder_card("选择元件后显示", "footprint"))
+
+    def _set_import_buttons_enabled(self, enabled: bool):
+        """Enable or disable the three component action buttons together."""
+        for btn in (
+            getattr(self, "btn_place_sch", None),
+            getattr(self, "btn_place_pcb", None),
+            getattr(self, "detail_import_btn", None),
+        ):
+            if btn:
+                btn.Enable(enabled)
+
     def _clear_detail(self):
         """Clear the detail panel when nothing is selected."""
         self._selected_result = None
@@ -2216,20 +2648,10 @@ class JLCImportDialog(wx.Dialog):
         self._footprint_svg_string = None
         self._cached_uuids = None
         self._detail_page = 0
-        self._page_indicator.set_page(0)
-        self.detail_lcsc.SetValue("")
-        self.detail_part.SetValue("")
-        self.detail_brand.SetValue("")
-        self.detail_package.SetValue("")
-        self.detail_price.SetValue("")
-        self.detail_stock.SetValue("")
-        self.detail_desc.SetValue("")
-        self._show_no_image()
+        self._set_empty_detail_visuals()
         self._datasheet_url = ""
-        self._lcsc_page_url = ""
-        self.detail_import_btn.Disable()
+        self._set_import_buttons_enabled(False)
         self.detail_datasheet_btn.Disable()
-        self.detail_lcsc_btn.Disable()
 
     def _on_result_select(self, event):
         """Select a search result and show details."""
@@ -2249,7 +2671,18 @@ class JLCImportDialog(wx.Dialog):
         self._footprint_bitmap = None
         self._footprint_svg_string = None
 
-        # Populate detail fields
+        # Populate detail fields (restore normal text color)
+        normal_fg = getattr(self, "_detail_default_fg", wx.SystemSettings.GetColour(wx.SYS_COLOUR_WINDOWTEXT))
+        for ctrl in (
+            self.detail_lcsc,
+            self.detail_part,
+            self.detail_brand,
+            self.detail_package,
+            self.detail_price,
+            self.detail_stock,
+            self.detail_desc,
+        ):
+            ctrl.SetForegroundColour(normal_fg)
         self.detail_lcsc.SetValue(f"{r['lcsc']}  ({r['type']})")
         self.detail_part.SetValue(r["model"])
         self.detail_brand.SetValue(r["brand"])
@@ -2263,10 +2696,14 @@ class JLCImportDialog(wx.Dialog):
         self._datasheet_url = r.get("datasheet", "")
         self.detail_datasheet_btn.Enable(bool(self._datasheet_url))
 
-        self._lcsc_page_url = r.get("url", "")
-        self.detail_lcsc_btn.Enable(bool(self._lcsc_page_url))
+        # Keep placement/import buttons disabled until EasyEDA footprint availability is confirmed
+        self._set_import_buttons_enabled(False)
+        if hasattr(self, "_update_home_options_for_component"):
+            self._update_home_options_for_component(r)
 
-        self.detail_import_btn.Enable()
+        # Reset symbol/footprint previews while loading
+        self._show_no_symbol()
+        self._show_no_footprint()
 
         # Fetch image in background
         image_url = r.get("image_url", "")
@@ -2275,13 +2712,11 @@ class JLCImportDialog(wx.Dialog):
         self._image_request_id += 1
         request_id = self._image_request_id
         if fetch_url or image_url:
-            if self._detail_page == 0:
-                self._show_skeleton()
+            self._show_skeleton()
             threading.Thread(target=self._fetch_image, args=(fetch_url, request_id, image_url), daemon=True).start()
         else:
             self._stop_skeleton()
-            if self._detail_page == 0:
-                self._show_no_image()
+            self._show_no_image()
 
         # Fetch symbol + footprint SVG data in background
         lcsc_id = r["lcsc"]
@@ -2316,35 +2751,18 @@ class JLCImportDialog(wx.Dialog):
     def _show_no_image(self):
         """Show a subtle 'no image' placeholder."""
         self._photo_bitmap = None
-        bmp = wx.Bitmap(160, 160)
-        dc = wx.MemoryDC(bmp)
-        dc.SetBackground(wx.Brush(wx.Colour(245, 245, 245)))
-        dc.Clear()
-        # Draw a subtle image icon (rectangle with mountain/sun)
-        dc.SetPen(wx.Pen(wx.Colour(200, 200, 200), 1))
-        dc.SetBrush(wx.TRANSPARENT_BRUSH)
-        dc.DrawRoundedRectangle(55, 60, 50, 40, 4)
-        # Mountain shape
-        dc.SetPen(wx.Pen(wx.Colour(200, 200, 200), 1))
-        dc.DrawLine(62, 92, 80, 78)
-        dc.DrawLine(80, 78, 88, 85)
-        dc.DrawLine(88, 85, 98, 75)
-        # Sun circle
-        dc.DrawCircle(90, 70, 5)
-        dc.SelectObject(wx.NullBitmap)
-        self.detail_image.SetBitmap(bmp)
+        self.detail_image.SetBitmap(self._make_placeholder_card("暂无实物图", "photo"))
 
     def _on_skeleton_tick(self, event):
         """Advance skeleton animation."""
-        if self._detail_page != 0:
-            return
-        self._skeleton_phase = (self._skeleton_phase + 3) % 200
+        psz = getattr(self, "_detail_preview_size", 220)
+        self._skeleton_phase = (self._skeleton_phase + 4) % (psz + 60)
         self._draw_skeleton_frame()
 
     def _draw_skeleton_frame(self):
         """Draw one frame of the skeleton shimmer over a rounded rect."""
-
-        bmp = wx.Bitmap(160, 160)
+        psz = getattr(self, "_detail_preview_size", 220)
+        bmp = wx.Bitmap(psz, psz)
         dc = wx.MemoryDC(bmp)
         dc.SetBackground(wx.Brush(wx.Colour(240, 240, 240)))
         dc.Clear()
@@ -2352,29 +2770,28 @@ class JLCImportDialog(wx.Dialog):
         # Draw the base rounded rectangle
         dc.SetPen(wx.TRANSPARENT_PEN)
         dc.SetBrush(wx.Brush(wx.Colour(225, 225, 225)))
-        dc.DrawRoundedRectangle(4, 4, 152, 152, 6)
+        dc.DrawRoundedRectangle(4, 4, psz - 8, psz - 8, 6)
 
         # Shimmer: a soft gradient band sweeping left to right
         phase = self._skeleton_phase
-        band_center = phase - 50  # range: -50 to 150
-        band_width = 60
+        band_center = phase - 50
+        band_width = 70
 
-        for x in range(4, 156):
+        for x in range(4, psz - 4):
             dist = abs(x - band_center)
             if dist < band_width // 2:
-                # Smooth falloff using cosine
                 t = dist / (band_width / 2.0)
                 alpha = int(25 * (1 + math.cos(t * math.pi)) / 2)
                 if alpha > 0:
                     c = min(255, 225 + alpha)
                     dc.SetPen(wx.Pen(wx.Colour(c, c, c), 1))
-                    dc.DrawLine(x, 4, x, 156)
+                    dc.DrawLine(x, 4, x, psz - 4)
 
         dc.SelectObject(wx.NullBitmap)
         self.detail_image.SetBitmap(bmp)
 
-    def _on_image_click(self, event):
-        """Open gallery view for the current selection."""
+    def _on_image_click(self, event, page: int = 0):
+        """Open gallery view for the current selection at the clicked preview page."""
         if not self._search_results:
             return
         # Find current selection index
@@ -2382,8 +2799,8 @@ class JLCImportDialog(wx.Dialog):
         if sel < 0:
             sel = 0
         self._gallery_index = sel
-        # Transfer current page (photo/footprint) to gallery
-        self._gallery_page = self._detail_page
+        self._detail_page = page
+        self._gallery_page = page
         self._gallery_page_indicator.set_page(self._gallery_page)
         self._enter_gallery()
 
@@ -2423,9 +2840,10 @@ class JLCImportDialog(wx.Dialog):
         self._gallery_desc.SetLabel(r.get("description", ""))
         self._gallery_desc.Wrap(self.GetSize().width - 30)
 
-        # Update nav buttons
-        self._gallery_prev.Enable(idx > 0)
-        self._gallery_next.Enable(idx < len(self._search_results) - 1)
+        # Keep prev/next always enabled to cycle through Photo / Symbol / Footprint
+        self._gallery_prev.Enable(True)
+        self._gallery_next.Enable(True)
+        self._update_gallery_title()
 
         # Reset gallery caches
         self._gallery_photo_bitmap = None
@@ -2442,7 +2860,9 @@ class JLCImportDialog(wx.Dialog):
         self._gallery_request_id += 1
         request_id = self._gallery_request_id
         if fetch_url or image_url:
-            threading.Thread(target=self._fetch_gallery_image, args=(fetch_url, request_id, image_url), daemon=True).start()
+            threading.Thread(
+                target=self._fetch_gallery_image, args=(fetch_url, request_id, image_url), daemon=True
+            ).start()
         else:
             if self._gallery_page == 0:
                 self._stop_gallery_skeleton()
@@ -2583,6 +3003,8 @@ class JLCImportDialog(wx.Dialog):
     def _on_gallery_page_change(self, page):
         """Handle gallery page indicator click to switch photo/symbol/footprint."""
         self._gallery_page = page
+        self._update_gallery_title()
+        self._stop_gallery_skeleton()
         if page == 0:
             if self._gallery_photo_bitmap:
                 self._gallery_image.SetBitmap(self._gallery_photo_bitmap)
@@ -2670,15 +3092,25 @@ class JLCImportDialog(wx.Dialog):
                 self._stop_gallery_skeleton()
                 self._show_gallery_no_image()
 
+    def _update_gallery_title(self):
+        """Update gallery header title to reflect the active preview page."""
+        if not hasattr(self, "_gallery_title"):
+            return
+        titles = ("实物图 (1/3)", "原理图符号 (2/3)", "PCB 封装 (3/3)")
+        page = self._gallery_page % 3
+        self._gallery_title.SetLabel(titles[page])
+
     def _on_gallery_prev(self, event):
-        if self._gallery_index > 0:
-            self._gallery_index -= 1
-            self._update_gallery()
+        """Switch to previous preview image (Photo / Symbol / Footprint)."""
+        new_page = (self._gallery_page - 1) % 3
+        self._gallery_page_indicator.set_page(new_page)
+        self._on_gallery_page_change(new_page)
 
     def _on_gallery_next(self, event):
-        if self._gallery_index < len(self._search_results) - 1:
-            self._gallery_index += 1
-            self._update_gallery()
+        """Switch to next preview image (Photo / Symbol / Footprint)."""
+        new_page = (self._gallery_page + 1) % 3
+        self._gallery_page_indicator.set_page(new_page)
+        self._on_gallery_page_change(new_page)
 
     def _on_gallery_close(self, event):
         self._exit_gallery()
@@ -2705,11 +3137,6 @@ class JLCImportDialog(wx.Dialog):
         if self._datasheet_url:
             webbrowser.open(self._datasheet_url)
 
-    def _on_lcsc_page(self, event):
-        """Open LCSC product page in browser."""
-        if self._lcsc_page_url:
-            webbrowser.open(self._lcsc_page_url)
-
     def _fetch_image(self, lcsc_url, request_id, direct_image_url=""):
         """Fetch product image in background thread."""
         try:
@@ -2733,29 +3160,26 @@ class JLCImportDialog(wx.Dialog):
         if not img_data:
             self._full_image_data = None
             self._photo_bitmap = None
-            if self._detail_page == 0:
-                self._show_no_image()
+            self._show_no_image()
             self.Layout()
             return
         try:
+            psz = getattr(self, "_detail_preview_size", 220)
             img = _bytes_to_wx_image(img_data)
             if img and img.IsOk():
                 self._full_image_data = img_data
-                thumb = img.Scale(160, 160, wx.IMAGE_QUALITY_HIGH)
+                thumb = img.Scale(psz, psz, wx.IMAGE_QUALITY_HIGH)
                 self._photo_bitmap = wx.Bitmap(thumb)
-                if self._detail_page == 0:
-                    self.detail_image.SetBitmap(self._photo_bitmap)
+                self.detail_image.SetBitmap(self._photo_bitmap)
             else:
                 self._full_image_data = None
                 self._photo_bitmap = None
-                if self._detail_page == 0:
-                    self._show_no_image()
+                self._show_no_image()
             self.Layout()
         except Exception:
             self._full_image_data = None
             self._photo_bitmap = None
-            if self._detail_page == 0:
-                self._show_no_image()
+            self._show_no_image()
             self.Layout()
 
     def _fetch_component_svgs(self, lcsc_id, request_id):
@@ -2782,71 +3206,461 @@ class JLCImportDialog(wx.Dialog):
             pass  # Preview is best-effort
 
     def _set_component_svgs(self, symbol_svg, footprint_svg, request_id):
-        """Main thread: render and cache both symbol and footprint SVGs."""
+        """Main thread: render and display both symbol and footprint SVGs side by side."""
         if self._symbol_request_id != request_id:
             return
-        # Cache symbol SVG
+        psz = getattr(self, "_detail_preview_size", 220)
+        # Render and display symbol SVG
         self._symbol_svg_string = symbol_svg
-        self._symbol_bitmap = render_svg_bitmap(symbol_svg) if symbol_svg else None
-        # Cache footprint SVG
+        self._symbol_bitmap = render_svg_bitmap(symbol_svg, size=psz) if symbol_svg else None
+        if self._symbol_bitmap:
+            self.detail_symbol_image.SetBitmap(self._symbol_bitmap)
+        else:
+            self._show_no_symbol()
+        # Render and display footprint SVG
         self._footprint_svg_string = footprint_svg
-        self._footprint_bitmap = render_svg_bitmap(footprint_svg) if footprint_svg else None
-        # Update display if currently viewing symbol or footprint page
-        if self._detail_page == 1:
-            if self._symbol_bitmap:
-                self.detail_image.SetBitmap(self._symbol_bitmap)
-            else:
-                self._show_no_symbol()
-        elif self._detail_page == 2:
-            if self._footprint_bitmap:
-                self.detail_image.SetBitmap(self._footprint_bitmap)
-            else:
-                self._show_no_footprint()
+        self._footprint_bitmap = render_svg_bitmap(footprint_svg, size=psz) if footprint_svg else None
+        if self._footprint_bitmap:
+            self.detail_footprint_image.SetBitmap(self._footprint_bitmap)
+        else:
+            self._show_no_footprint()
+        # Enable placement/import buttons only when a usable EasyEDA footprint exists
+        has_fp = bool(footprint_svg)
+        self._has_easyeda_data = has_fp
+        self._set_import_buttons_enabled(has_fp)
+        self.Layout()
 
     def _on_no_easyeda_data(self, request_id):
         """Main thread: the API has no schematic/footprint for this part."""
         if self._symbol_request_id != request_id:
             return
         self._has_easyeda_data = False
-        self.detail_import_btn.Disable()
+        self._set_import_buttons_enabled(False)
         self._stop_skeleton()
-        bmp = _no_easyeda_placeholder(160)
-        self._photo_bitmap = bmp
+        psz = getattr(self, "_detail_preview_size", 220)
+        bmp = _no_easyeda_placeholder(psz)
         self._symbol_bitmap = bmp
         self._footprint_bitmap = bmp
-        self.detail_image.SetBitmap(bmp)
-
-    def _on_page_change(self, page):
-        """Handle page indicator click to switch between photo, symbol, and footprint."""
-        self._detail_page = page
-        if page == 0:
-            if self._photo_bitmap:
-                self.detail_image.SetBitmap(self._photo_bitmap)
-            else:
-                self._show_no_image()
-        elif page == 1:
-            if self._symbol_bitmap:
-                self.detail_image.SetBitmap(self._symbol_bitmap)
-            else:
-                self._show_no_symbol()
-        else:
-            if self._footprint_bitmap:
-                self.detail_image.SetBitmap(self._footprint_bitmap)
-            else:
-                self._show_no_footprint()
+        self.detail_symbol_image.SetBitmap(bmp)
+        self.detail_footprint_image.SetBitmap(bmp)
 
     def _show_no_symbol(self):
         """Show a placeholder when symbol preview is unavailable."""
-        self.detail_image.SetBitmap(_no_footprint_placeholder(160, not has_svg_support()))
+        self.detail_symbol_image.SetBitmap(self._make_placeholder_card("暂无符号预览", "symbol"))
 
     def _show_no_footprint(self):
         """Show a placeholder when footprint preview is unavailable."""
-        self.detail_image.SetBitmap(_no_footprint_placeholder(160, not has_svg_support()))
+        self.detail_footprint_image.SetBitmap(self._make_placeholder_card("暂无封装预览", "footprint"))
+
+    def _refresh_ipc_status(self):
+        """Detect and refresh KiCad IPC server connection status."""
+        if not hasattr(self, "ipc_status_indicator"):
+            return
+
+        # Check if running in-process inside KiCad
+        is_in_kicad = False
+        try:
+            if self.board is not None:
+                is_in_kicad = True
+            else:
+                import pcbnew
+
+                if pcbnew.GetBoard() is not None:
+                    is_in_kicad = True
+        except Exception:
+            is_in_kicad = False
+
+        if is_in_kicad:
+            self.ipc_status_indicator.SetLabel("🟢 KiCad: 内部插件模式")
+            self.ipc_status_indicator.SetForegroundColour(wx.Colour(0, 140, 0))
+            self.ipc_status_indicator.SetToolTip("已在 KiCad 内部以原生插件运行，直连 PCB 编辑器")
+            self.Layout()
+            return
+
+        if not self._ipc_conn.is_library_available:
+            self.ipc_status_indicator.SetLabel("⚪ KiCad IPC: 未安装库")
+            self.ipc_status_indicator.SetForegroundColour(wx.Colour(140, 140, 140))
+            self.ipc_status_indicator.SetToolTip("未检测到 kicad-python 库。点击右侧刷新可尝试自动安装。")
+            return
+
+        ok, msg = self._ipc_conn.connect()
+        if ok:
+            self.ipc_status_indicator.SetLabel("🟢 KiCad IPC: 已连接")
+            self.ipc_status_indicator.SetForegroundColour(wx.Colour(0, 140, 0))
+            self.ipc_status_indicator.SetToolTip(msg)
+        else:
+            self.ipc_status_indicator.SetLabel("⚪ KiCad IPC: 未连接")
+            self.ipc_status_indicator.SetForegroundColour(wx.Colour(120, 120, 120))
+            self.ipc_status_indicator.SetToolTip(f"未连接到 KiCad IPC 服务 ({msg})\n请确保 KiCad 9/10 正在运行")
+        self.Layout()
+
+    def _on_ipc_heartbeat(self, event=None):
+        """Periodic heartbeat timer callback to keep IPC connection alive & indicator updated."""
+        if self._closing or not hasattr(self, "ipc_status_indicator"):
+            return
+        try:
+            if self.board is not None:
+                return
+            import pcbnew
+            if pcbnew.GetBoard() is not None:
+                return
+        except Exception:
+            pass
+
+        if not self._ipc_conn.is_library_available:
+            return
+
+        # Check connection health and silently auto-reconnect if dropped
+        if not self._ipc_conn.check_connection():
+            ok, msg = self._ipc_conn.connect()
+            if ok:
+                self.ipc_status_indicator.SetLabel("🟢 KiCad IPC: 已连接")
+                self.ipc_status_indicator.SetForegroundColour(wx.Colour(0, 140, 0))
+                self.ipc_status_indicator.SetToolTip(msg)
+                self.Layout()
+            else:
+                if "未连接" not in self.ipc_status_indicator.GetLabel():
+                    self.ipc_status_indicator.SetLabel("⚪ KiCad IPC: 未连接")
+                    self.ipc_status_indicator.SetForegroundColour(wx.Colour(120, 120, 120))
+                    self.ipc_status_indicator.SetToolTip(f"未连接到 KiCad IPC 服务 ({msg})\n请确保 KiCad 正在运行")
+                    self.Layout()
+        else:
+            if "已连接" not in self.ipc_status_indicator.GetLabel():
+                self.ipc_status_indicator.SetLabel("🟢 KiCad IPC: 已连接")
+                self.ipc_status_indicator.SetForegroundColour(wx.Colour(0, 140, 0))
+                self.ipc_status_indicator.SetToolTip("已连接到 KiCad IPC 服务")
+                self.Layout()
+
+    def _on_click_refresh_ipc(self, event=None):
+        """Explicit click handler for IPC refresh button: handles auto-install if missing."""
+        if not self._ipc_conn.is_library_available:
+            ask = wx.MessageDialog(
+                self,
+                "未检测到 kicad-python (kipy) 库。\n\n是否立即尝试自动安装到 KiCad Python 环境？\n"
+                "(命令: python -m pip install --user kicad-python)",
+                "KiCad IPC 库安装",
+                wx.YES_NO | wx.ICON_QUESTION,
+            )
+            if ask.ShowModal() == wx.ID_YES:
+                ask.Destroy()
+                from .ipc.connection import try_install_kipy
+
+                self._log("正在后台尝试安装 kicad-python...")
+                ok, msg = try_install_kipy()
+                self._log(msg)
+                if ok:
+                    self._refresh_ipc_status()
+                return
+            ask.Destroy()
+        self._refresh_ipc_status()
+
+    def _on_home_fp_mode_change(self, event):
+        """Enable/disable footprint name & 3D controls based on footprint choice."""
+        easyeda_active = self.opt_fp_import.GetValue()
+        self.opt_fp_name.Enable(easyeda_active)
+        self.opt_model_name.Enable(easyeda_active)
+        self.opt_model_format.Enable(easyeda_active)
+
+    def _on_home_browse_footprint(self, event):
+        """Open footprint library browser from home panel."""
+        dlg = FootprintBrowserDialog(
+            self,
+            project_dir=self._get_project_dir(),
+            kicad_version=self._get_kicad_version(),
+            initial_selection=self._matched_footprint_ref,
+            jlc_lib_name=self._lib_name,
+            jlc_global_lib_dir=self._global_lib_dir,
+        )
+        if dlg.ShowModal() == wx.ID_OK:
+            chosen = dlg.get_selection()
+            if chosen:
+                self._matched_footprint_ref = chosen
+                self.opt_kicad_ref_label.SetLabel(chosen)
+                self.opt_fp_kicad.SetValue(True)
+                self._on_home_fp_mode_change(None)
+                self.Layout()
+        dlg.Destroy()
+
+    def _on_open_settings(self, event):
+        """Open Library & Environment Variables settings dialog."""
+        dlg = LibrarySettingsDialog(self, kicad_version=self._get_kicad_version())
+        if dlg.ShowModal() == wx.ID_OK:
+            # Refresh local config references
+            cfg = load_config()
+            self._lib_name = cfg.get("lib_name", "JLCImport")
+            self.lib_name_input.SetValue(self._lib_name)
+            new_global = cfg.get("global_lib_dir", "")
+            if new_global:
+                self._global_lib_dir = new_global
+                self._global_path_label.SetLabel(self._truncate_path(new_global))
+                self._global_path_label.SetToolTip(new_global)
+            self._log("Settings updated successfully.")
+        dlg.Destroy()
+
+    def _on_open_metadata_dialog(self, event):
+        """Open MetadataEditDialog to allow detailed editing of description, manufacturer, etc."""
+        if not self._selected_result:
+            return
+        r = self._selected_result
+        clean_name = sanitize_name(r.get("model", ""))
+        val = self.opt_value.GetValue().strip() if hasattr(self, "opt_value") else (r.get("value") or clean_name)
+        mfr = (
+            self.opt_manufacturer.GetValue().strip()
+            if hasattr(self, "opt_manufacturer")
+            else (r.get("manufacturer") or r.get("brand") or "")
+        )
+        desc = (
+            self.opt_desc.GetValue().strip()
+            if hasattr(self, "opt_desc")
+            else (r.get("description") or "")
+        )
+        keywords = (
+            self.opt_keywords.GetValue().strip()
+            if hasattr(self, "opt_keywords")
+            else (r.get("package") or "")
+        )
+        fp_name = self.opt_fp_name.GetValue().strip() if hasattr(self, "opt_fp_name") else clean_name
+        model_name = self.opt_model_name.GetValue().strip() if hasattr(self, "opt_model_name") else clean_name
+
+        meta = {
+            "value": val,
+            "description": desc,
+            "keywords": keywords,
+            "manufacturer": mfr,
+            "__component_name": clean_name,
+            "__footprint_candidate_ref": getattr(self, "_matched_footprint_ref", ""),
+            "__model_name": model_name,
+            "__footprint_name": fp_name,
+        }
+        dlg = MetadataEditDialog(self, meta)
+        if dlg.ShowModal() == wx.ID_OK:
+            updated = dlg.get_metadata()
+            if hasattr(self, "opt_value") and "value" in updated:
+                self.opt_value.SetValue(updated["value"])
+            if hasattr(self, "opt_manufacturer") and "manufacturer" in updated:
+                self.opt_manufacturer.SetValue(updated["manufacturer"])
+            if hasattr(self, "opt_desc") and "description" in updated:
+                self.opt_desc.SetValue(updated["description"])
+            if hasattr(self, "opt_keywords") and "keywords" in updated:
+                self.opt_keywords.SetValue(updated["keywords"])
+            if hasattr(self, "opt_fp_name") and "__footprint_name" in updated:
+                self.opt_fp_name.SetValue(updated["__footprint_name"])
+            if hasattr(self, "opt_model_name") and "__model_name" in updated:
+                self.opt_model_name.SetValue(updated["__model_name"])
+            if hasattr(self, "opt_model_format") and "__model_format" in updated:
+                self.opt_model_format.SetSelection(updated["__model_format"])
+            # Cache extra fields for the import worker
+            self._custom_metadata = updated
+        dlg.Destroy()
+
+    def _update_home_options_for_component(self, r: dict):
+        """Pre-populate footprint, 3D, and metadata options for the selected component."""
+        model = r.get("model", "")
+        clean_name = sanitize_name(model)
+        val = r.get("value") or model
+        mfr = r.get("manufacturer") or r.get("brand") or ""
+        if hasattr(self, "opt_value"):
+            self.opt_value.SetValue(val)
+        if hasattr(self, "opt_manufacturer"):
+            self.opt_manufacturer.SetValue(mfr)
+        if hasattr(self, "opt_keywords"):
+            self.opt_keywords.SetValue(r.get("package") or "")
+        if hasattr(self, "opt_desc"):
+            self.opt_desc.SetValue(r.get("description") or "")
+        self.opt_fp_name.SetValue(clean_name)
+        self.opt_model_name.SetValue(clean_name)
+
+        # Match KiCad footprint in background
+        pkg = r.get("package", "")
+        proj_dir = self._get_project_dir()
+        kicad_ver = self._get_kicad_version()
+        matched = find_best_matching_footprint(pkg, proj_dir, kicad_version=kicad_ver)
+        if matched:
+            self._matched_footprint_ref = matched
+            self.opt_kicad_ref_label.SetLabel(matched)
+            self.opt_fp_kicad.SetValue(True)
+        else:
+            self._matched_footprint_ref = ""
+            self.opt_kicad_ref_label.SetLabel("(无推荐官方匹配)")
+            self.opt_fp_import.SetValue(True)
+        self._on_home_fp_mode_change(None)
+
+    def _is_already_imported(self, lib_dir: str, name: str, check_type: str = "all", fp_name: str = "") -> bool:
+        """Check if component footprint and/or symbol are already present in target library."""
+        try:
+            try:
+                from .importer import check_existing_files
+            except (ImportError, ValueError):
+                from importer import check_existing_files
+
+            target_fp = fp_name or name
+            if not target_fp and hasattr(self, "opt_fp_name") and self.opt_fp_name.GetValue().strip():
+                target_fp = self.opt_fp_name.GetValue().strip()
+
+            existing = check_existing_files(lib_dir, self._lib_name, target_fp, sym_name=name)
+            if (
+                not existing
+                and hasattr(self, "_global_lib_dir")
+                and self._global_lib_dir
+                and self._global_lib_dir != lib_dir
+            ):
+                existing = check_existing_files(self._global_lib_dir, self._lib_name, target_fp, sym_name=name)
+            if check_type == "pcb":
+                return "footprint" in existing
+            elif check_type == "sch":
+                return "symbol" in existing
+            return bool(existing)
+        except Exception:
+            return False
+
+    def _execute_placement(self, action: str, name: str, lib_dir: str = "", footprint_ref: str = ""):
+        """Execute placement and focus the target editor."""
+        if action == "pcb":
+            self._log("\n>>> [PCB 放置] 正在向 KiCad PCB 编辑器载入封装...")
+            fp_lib = self._lib_name
+            target_fp = name
+            if footprint_ref and ":" in footprint_ref:
+                fp_lib, target_fp = footprint_ref.split(":", 1)
+            elif (
+                hasattr(self, "opt_fp_kicad")
+                and self.opt_fp_kicad.GetValue()
+                and getattr(self, "_matched_footprint_ref", "")
+                and ":" in self._matched_footprint_ref
+            ):
+                fp_lib, target_fp = self._matched_footprint_ref.split(":", 1)
+            elif hasattr(self, "opt_fp_name") and self.opt_fp_name.GetValue().strip():
+                target_fp = self.opt_fp_name.GetValue().strip()
+            ok, msg = place_footprint_interactive(fp_lib, target_fp, lib_dir=lib_dir)
+            self._log(f">>> {msg}")
+        elif action == "sch":
+            self._log("\n>>> [原理图放置] 正在准备 KiCad 原理图符号放置...")
+            val = (
+                self.opt_value.GetValue().strip()
+                if hasattr(self, "opt_value") and self.opt_value.GetValue().strip()
+                else (
+                    self._selected_result.get("value") or self._selected_result.get("model", name)
+                    if self._selected_result
+                    else name
+                )
+            )
+            desc = (
+                self.opt_desc.GetValue().strip()
+                if hasattr(self, "opt_desc") and self.opt_desc.GetValue().strip()
+                else (self._selected_result.get("description", "") if self._selected_result else "")
+            )
+            if footprint_ref:
+                fp_ref = footprint_ref
+            elif (
+                hasattr(self, "opt_fp_kicad")
+                and self.opt_fp_kicad.GetValue()
+                and getattr(self, "_matched_footprint_ref", "")
+            ):
+                fp_ref = self._matched_footprint_ref
+            else:
+                target_fp = name
+                if hasattr(self, "opt_fp_name") and self.opt_fp_name.GetValue().strip():
+                    target_fp = self.opt_fp_name.GetValue().strip()
+                fp_ref = f"{self._lib_name}:{target_fp}"
+            ok, msg = inject_symbol_to_schematic(
+                self._lib_name,
+                name,
+                value=val,
+                footprint_ref=fp_ref,
+                description=desc,
+                lib_dir=lib_dir,
+            )
+            self._log(f">>> {msg}")
+        self._pending_ipc_action = "import"
+
+    def _focus_kicad_editor(self, target: str = "pcb", minimize: bool = False):
+        """Give focus to target KiCad editor window."""
+        if minimize:
+            try:
+                # Do not minimize if running as a stay-on-top floating drawer
+                if not (self.GetWindowStyle() & wx.STAY_ON_TOP):
+                    self.Iconize(True)
+            except Exception:
+                pass
+
+        from .ipc.connection import raise_kicad_window
+
+        raise_kicad_window(target)
+
+    def _get_imported_entry(self, lcsc_id: str) -> dict | None:
+        """Look up an already-imported component by LCSC ID."""
+        if not lcsc_id:
+            return None
+        if not hasattr(self, "_imported_components"):
+            self._imported_components = {}
+        entry = self._imported_components.get(lcsc_id)
+        if entry:
+            return entry
+        self._refresh_imported_ids()
+        return self._imported_components.get(lcsc_id)
+
+    def _on_place_pcb(self, event):
+        """Handler for '放置到 PCB' button."""
+        self._pending_ipc_action = "pcb"
+        if not self._selected_result:
+            self._log("Error: Select a search result first")
+            return
+        lcsc_id = self._selected_result.get("lcsc", "")
+        lib_dir = self._resolve_target_lib_dir()
+
+        # Fast path 1: already imported by LCSC ID -> reuse exact footprint without re-downloading
+        entry = self._get_imported_entry(lcsc_id)
+        if entry:
+            fp_ref = entry.get("footprint_ref", "")
+            sym_name = entry.get("sym_name", "")
+            entry_dir = entry.get("lib_dir") or lib_dir
+            self._log(f"元器件 {lcsc_id} ({sym_name}) 已存在于库中，直接执行 PCB 放置...")
+            self._execute_placement("pcb", sym_name, lib_dir=entry_dir, footprint_ref=fp_ref)
+            return
+
+        # Fast path 2: check by sanitized model/footprint name on disk
+        name = sanitize_name(self._selected_result.get("model", ""))
+        fp_name = name
+        if hasattr(self, "opt_fp_name") and self.opt_fp_name.GetValue().strip():
+            fp_name = self.opt_fp_name.GetValue().strip()
+        if lib_dir and self._is_already_imported(lib_dir, name, check_type="pcb", fp_name=fp_name):
+            self._log(f"元器件 '{name}' 封装已存在于库中，直接执行 PCB 放置...")
+            self._execute_placement("pcb", fp_name, lib_dir=lib_dir)
+            return
+        self._on_import(event)
+
+    def _on_place_schematic(self, event):
+        """Handler for '放置到原理图' button."""
+        self._pending_ipc_action = "sch"
+        if not self._selected_result:
+            self._log("Error: Select a search result first")
+            return
+        lcsc_id = self._selected_result.get("lcsc", "")
+        lib_dir = self._resolve_target_lib_dir()
+
+        # Fast path 1: already imported by LCSC ID -> reuse exact symbol without re-downloading
+        entry = self._get_imported_entry(lcsc_id)
+        if entry:
+            sym_name = entry.get("sym_name", "")
+            fp_ref = entry.get("footprint_ref", "")
+            entry_dir = entry.get("lib_dir") or lib_dir
+            self._log(f"元器件 {lcsc_id} ({sym_name}) 已存在于库中，直接唤醒原理图放置...")
+            self._execute_placement("sch", sym_name, lib_dir=entry_dir, footprint_ref=fp_ref)
+            return
+
+        # Fast path 2: check by sanitized model name on disk
+        name = sanitize_name(self._selected_result.get("model", ""))
+        if lib_dir and self._is_already_imported(lib_dir, name, check_type="sch"):
+            self._log(f"元器件 '{name}' 符号已存在于库中，直接唤醒原理图放置...")
+            self._execute_placement("sch", name, lib_dir=lib_dir)
+            return
+        self._on_import(event)
 
     def _on_import(self, event):
         if not self._selected_result:
             self._log("Error: Select a search result first")
             return
+        if not hasattr(self, "_pending_ipc_action") or self._pending_ipc_action not in ("pcb", "sch"):
+            self._pending_ipc_action = "import"
 
         lcsc_id = self._selected_result["lcsc"]
 
@@ -2856,22 +3670,50 @@ class JLCImportDialog(wx.Dialog):
         else:
             lib_dir = self._get_project_dir()
             if not lib_dir:
-                self._log("Error: No board file open. Use Global destination or open a board.")
-                return
+                if self._global_lib_dir:
+                    self._log("提示: 未检测到活动的 KiCad 工程，自动使用全局库路径...")
+                    lib_dir = self._global_lib_dir
+                    self.dest_global.SetValue(True)
+                else:
+                    self._log("Error: No board file open. Use Global destination or open a board.")
+                    return
 
-        self.status_text.Clear()
-        self._main_panel.Disable()
-        self._busy_overlay.show()
-
+        if self.status_text:
+            self.status_text.Clear()
         search_result = self._selected_result
         lib_name = self._lib_name
         kicad_version = self._get_kicad_version()
+
+        action = getattr(self, "_pending_ipc_action", "import")
+        part_name = search_result.get("model", "") or search_result.get("title", "")
+        if action == "sch":
+            title = "正在准备放置到原理图…"
+            subtitle = f"正在提取 {part_name} 符号数据并写入剪贴板…" if part_name else "正在提取符号数据并写入剪贴板…"
+        elif action == "pcb":
+            title = "正在准备放置到 PCB…"
+            subtitle = f"正在下载 {part_name} 封装及 3D 模型并通过 IPC 注入…" if part_name else "正在下载封装及 3D 模型…"
+        else:
+            title = "正在下载与导入元件…"
+            subtitle = f"正在下载 {part_name} 封装及 3D 模型并写入库…" if part_name else "正在下载 EasyEDA 封装及 3D 模型…"
+
+        self._set_action_buttons_enabled(False)
+        self._busy_overlay.show(title=title, subtitle=subtitle)
 
         threading.Thread(
             target=self._import_worker,
             args=(lcsc_id, lib_dir, lib_name, use_global, search_result, kicad_version),
             daemon=True,
         ).start()
+
+    def _set_action_buttons_enabled(self, enabled: bool):
+        for btn in (
+            getattr(self, "btn_place_sch", None),
+            getattr(self, "btn_place_pcb", None),
+            getattr(self, "detail_import_btn", None),
+            getattr(self, "search_btn", None),
+        ):
+            if btn:
+                btn.Enable(enabled)
 
     def _import_worker(self, lcsc_id, lib_dir, lib_name, use_global, search_result, kicad_version):
         """Background thread: run the import."""
@@ -2903,25 +3745,56 @@ class JLCImportDialog(wx.Dialog):
         """Main thread: handle successful import completion."""
         if self._closing:
             return
-        self._busy_overlay.dismiss()
-        self._main_panel.Enable()
+        if getattr(self, "_busy_overlay", None):
+            self._busy_overlay.dismiss()
+        if hasattr(self, "_set_action_buttons_enabled"):
+            self._set_action_buttons_enabled(True)
+        elif hasattr(self, "_main_panel") and hasattr(self._main_panel, "Enable"):
+            self._main_panel.Enable()
         if result is None:
             self._log("Import cancelled.")
         else:
             title = result["title"]
             name = result["name"]
+            fp_ref = result.get("footprint_ref", "")
             self._log(f"\nDone! '{title}' imported as {self._lib_name}:{name}")
+            target_lib_dir = self._resolve_target_lib_dir()
+            if self._selected_result and self._selected_result.get("lcsc"):
+                lcsc_id = self._selected_result["lcsc"]
+                if not hasattr(self, "_imported_components"):
+                    self._imported_components = {}
+                self._imported_components[lcsc_id] = {
+                    "sym_name": name,
+                    "footprint_ref": fp_ref,
+                    "lib_dir": target_lib_dir,
+                }
             self._refresh_imported_ids()
             self._repopulate_results()
             self._persist_destination()
+
+            # Execute pending IPC action if requested
+            action = getattr(self, "_pending_ipc_action", "import")
+            if action in ("pcb", "sch"):
+                self._execute_placement(action, name, lib_dir=target_lib_dir, footprint_ref=fp_ref)
+            else:
+                self._pending_ipc_action = "import"
 
     def _on_import_error(self, msg):
         """Main thread: handle import error."""
         if self._closing:
             return
-        self._busy_overlay.dismiss()
-        self._main_panel.Enable()
+        if getattr(self, "_busy_overlay", None):
+            self._busy_overlay.dismiss()
+        if hasattr(self, "_set_action_buttons_enabled"):
+            self._set_action_buttons_enabled(True)
+        elif hasattr(self, "_main_panel") and hasattr(self._main_panel, "Enable"):
+            self._main_panel.Enable()
         self._log(msg)
+        if isinstance(self, wx.Window) and wx.GetApp():
+            try:
+                wx.MessageBox(msg, "导入错误", wx.OK | wx.ICON_ERROR, self)
+            except Exception:
+                pass
 
     def _get_kicad_version(self) -> int:
         """Return the selected KiCad version from the dropdown."""
@@ -2929,16 +3802,37 @@ class JLCImportDialog(wx.Dialog):
         return int(self._version_labels[idx])
 
     def _confirm_metadata(self, metadata: dict) -> dict | None:
-        """Show the metadata edit dialog and return edited values, or None to cancel."""
-        dlg = MetadataEditDialog(self, metadata)
-        try:
-            if dlg.ShowModal() == wx.ID_OK:
-                return dlg.get_metadata()
-            return None
-        finally:
-            dlg.Destroy()
+        """Confirm metadata directly from home panel options (no secondary modal popup)."""
+        result = dict(metadata)
+        if hasattr(self, "_custom_metadata") and self._custom_metadata:
+            result.update(self._custom_metadata)
+
+        if hasattr(self, "opt_value") and self.opt_value.GetValue().strip():
+            result["value"] = self.opt_value.GetValue().strip()
+        if hasattr(self, "opt_manufacturer") and self.opt_manufacturer.GetValue().strip():
+            result["manufacturer"] = self.opt_manufacturer.GetValue().strip()
+        if hasattr(self, "opt_keywords") and self.opt_keywords.GetValue().strip():
+            result["keywords"] = self.opt_keywords.GetValue().strip()
+        if hasattr(self, "opt_desc") and self.opt_desc.GetValue().strip():
+            result["description"] = self.opt_desc.GetValue().strip()
+
+        if (
+            hasattr(self, "opt_fp_kicad")
+            and self.opt_fp_kicad.GetValue()
+            and getattr(self, "_matched_footprint_ref", "")
+        ):
+            result["__reuse_existing_footprint"] = True
+            result["__manually_chosen_footprint"] = self._matched_footprint_ref
+        elif hasattr(self, "opt_fp_name"):
+            result["__reuse_existing_footprint"] = False
+            result["__footprint_name"] = self.opt_fp_name.GetValue().strip()
+            result["__model_name"] = self.opt_model_name.GetValue().strip()
+            result["__model_format"] = self.opt_model_format.GetSelection()
+        return result
 
     def _confirm_overwrite(self, name, existing):
+        if getattr(self, "_pending_ipc_action", "import") in ("pcb", "sch"):
+            return True
         items = ", ".join(existing)
         msg = f"'{name}' already exists ({items}). Overwrite?"
         dlg = wx.MessageDialog(self, msg, "Confirm Overwrite", wx.YES_NO | wx.ICON_QUESTION)
@@ -2961,11 +3855,9 @@ class JLCImportDialog(wx.Dialog):
                 try:
                     if self._closing:
                         return
-                    self._main_panel.Enable()
                     self._busy_overlay.dismiss()
                     result[0] = self._confirm_metadata(metadata)
                     if not self._closing:
-                        self._main_panel.Disable()
                         self._busy_overlay.show()
                 finally:
                     done.set()
@@ -2985,11 +3877,9 @@ class JLCImportDialog(wx.Dialog):
                 try:
                     if self._closing:
                         return
-                    self._main_panel.Enable()
                     self._busy_overlay.dismiss()
                     result[0] = self._confirm_overwrite(name, existing)
                     if not self._closing:
-                        self._main_panel.Disable()
                         self._busy_overlay.show()
                 finally:
                     done.set()
@@ -3010,5 +3900,5 @@ class JLCImportDialog(wx.Dialog):
             search_result=search_result,
             confirm_metadata=confirm_metadata,
             confirm_overwrite=confirm_overwrite,
-            pre_fetched_uuids=self._cached_uuids,
+            pre_fetched_uuids=getattr(self, "_cached_uuids", None),
         )
