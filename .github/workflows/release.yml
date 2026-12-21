@@ -106,15 +106,10 @@ jobs:
           TAG="${GITHUB_REF_NAME}"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
-      - name: Build PCM ZIPs (IPC for KiCad 11+ and SWIG for KiCad 8/9/10)
+      - name: Build PCM ZIPs and dual-runtime repository metadata (IPC for KiCad 11+, SWIG for KiCad 8-10)
         run: |
           python3 tools/build_pcm.py \
-            --runtime ipc \
-            --tag "${{ steps.release_meta.outputs.tag }}" \
-            --github-repo "${{ github.repository }}" \
-            --output-dir .
-          python3 tools/build_pcm.py \
-            --runtime swig \
+            --runtime both \
             --tag "${{ steps.release_meta.outputs.tag }}" \
             --github-repo "${{ github.repository }}" \
             --output-dir .

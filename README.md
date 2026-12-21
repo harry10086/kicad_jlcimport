@@ -16,7 +16,7 @@ JLCImport is a KiCad action plugin that imports symbols, footprints, and 3D mode
 - Handles modern KiCad formats (**8 / 9 / 10 / 11**).
 - Ships with plugin, CLI, GUI, and TUI workflows.
 
-![Search and details](images/search.png)
+![Search and details](images/JLCinput.png)
 
 ## Install
 

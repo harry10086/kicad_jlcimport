@@ -159,6 +159,31 @@ def _get_pcm_icon_data() -> bytes:
         return handle.read()
 
 
+def _make_runtime_metadata(template_metadata: Dict, base_version: str, runtime: str) -> Dict:
+    """Create a metadata.json dict tailored for a specific runtime ('swig' or 'ipc').
+
+    SWIG targets KiCad 8.0–10.99 with *base_version* (e.g. '2.0.0').
+    IPC targets KiCad 11.0+ with '<base_version>.1' (e.g. '2.0.0.1') so both
+    entries can coexist in the same packages.json with distinct pure-numeric
+    PCM version strings.
+    """
+    meta = copy.deepcopy(template_metadata)
+    entry = meta["versions"][0]
+    if runtime == "ipc":
+        parts = base_version.split(".")
+        ipc_version = base_version if len(parts) >= 4 else f"{base_version}.1"
+        entry["version"] = ipc_version
+        entry["kicad_version"] = "11.0"
+        entry.pop("kicad_version_max", None)
+        entry["runtime"] = "ipc"
+    else:
+        entry["version"] = base_version
+        entry["kicad_version"] = "8.0"
+        entry["kicad_version_max"] = "10.99"
+        entry["runtime"] = "swig"
+    return meta
+
+
 def _build_pcm_zip(
     zip_path: str, metadata_path: str, metadata_doc: Dict = None, runtime: str = "swig"
 ) -> int:
@@ -166,9 +191,6 @@ def _build_pcm_zip(
     install_size = 0
 
     effective_meta = copy.deepcopy(metadata_doc if metadata_doc is not None else _read_metadata(metadata_path))
-    if runtime == "ipc":
-        effective_meta["versions"][0]["runtime"] = "ipc"
-        effective_meta["versions"][0]["kicad_version"] = "9.0"
 
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
         metadata_bytes = _json_bytes(effective_meta)
@@ -209,6 +231,14 @@ def _build_pcm_zip(
     return install_size
 
 
+def _build_packages_json_multi(release_metadata: Dict, version_entries: list) -> Dict:
+    """Build packages.json containing one or more runtime version entries."""
+    package_doc = copy.deepcopy(release_metadata)
+    package_doc.pop("$schema", None)
+    package_doc["versions"] = version_entries
+    return {"$schema": SCHEMA_URL, "packages": [package_doc]}
+
+
 def _build_packages_json(
     release_metadata: Dict,
     version: str,
@@ -217,17 +247,14 @@ def _build_packages_json(
     install_size: int,
     zip_sha256: str,
 ) -> Dict:
-    package_doc = copy.deepcopy(release_metadata)
-    package_doc.pop("$schema", None)
-    versions = package_doc.get("versions")
+    versions = release_metadata.get("versions")
     first_version = copy.deepcopy(versions[0]) if isinstance(versions, list) and versions else {}
     first_version["version"] = version
     first_version["download_url"] = download_url
     first_version["download_sha256"] = zip_sha256
     first_version["download_size"] = zip_size
     first_version["install_size"] = install_size
-    package_doc["versions"] = [first_version]
-    return {"$schema": SCHEMA_URL, "packages": [package_doc]}
+    return _build_packages_json_multi(release_metadata, [first_version])
 
 
 def _build_resources_zip(resources_zip_path: str, package_identifier: str) -> bool:
@@ -305,9 +332,9 @@ def main() -> None:
     parser.add_argument("--metadata", default=METADATA_PATH, help="Path to metadata.json template")
     parser.add_argument(
         "--runtime",
-        choices=["swig", "ipc"],
+        choices=["swig", "ipc", "both"],
         default="swig",
-        help="Plugin runtime: 'swig' for KiCad 8/9/10 ActionPlugin, 'ipc' for KiCad 9/10/11+ IPC API",
+        help="Plugin runtime: 'swig' (KiCad 8-10), 'ipc' (KiCad 11+), or 'both' (dual-entry packages.json)",
     )
     parser.add_argument(
         "--kicad-ver",
@@ -329,39 +356,42 @@ def main() -> None:
     default_version = template_metadata["versions"][0]["version"]
     version = args.version or (_version_from_tag(tag) if tag else default_version)
 
-    if args.zip_name:
-        zip_name = args.zip_name
-    elif tag:
-        suffix = "-ipc" if args.runtime == "ipc" else ""
-        zip_name = f"JLCImport{suffix}-{tag}.zip"
-    else:
-        zip_name = "JLCImport-ipc-dev.zip" if args.runtime == "ipc" else "JLCImport-dev.zip"
-    zip_path = os.path.join(args.output_dir, zip_name)
+    runtimes = ["ipc", "swig"] if args.runtime == "both" else [args.runtime]
+    version_entries = []
+    built_zips = []
 
-    metadata_for_zip = _release_metadata(template_metadata, version) if version != default_version else copy.deepcopy(template_metadata)
-    if args.runtime == "ipc":
-        metadata_for_zip["versions"][0]["runtime"] = "ipc"
-        metadata_for_zip["versions"][0]["kicad_version"] = "9.0"
-    release_metadata = metadata_for_zip
-    install_size = _build_pcm_zip(zip_path, args.metadata, metadata_for_zip, runtime=args.runtime)
-    zip_size = os.path.getsize(zip_path)
-    zip_sha256 = _sha256_file(zip_path)
+    for rt in runtimes:
+        if args.zip_name and len(runtimes) == 1:
+            zip_name = args.zip_name
+        elif tag:
+            suffix = "-ipc" if rt == "ipc" else ""
+            zip_name = f"JLCImport{suffix}-{tag}.zip"
+        else:
+            zip_name = "JLCImport-ipc-dev.zip" if rt == "ipc" else "JLCImport-dev.zip"
+        zip_path = os.path.join(args.output_dir, zip_name)
 
-    if args.download_url:
-        download_url = args.download_url
-    elif tag and args.github_repo:
-        download_url = f"https://github.com/{args.github_repo}/releases/download/{tag}/{zip_name}"
-    else:
-        download_url = f"http://localhost:8000/{zip_name}"
+        meta_rt = _make_runtime_metadata(template_metadata, version, rt)
+        install_size = _build_pcm_zip(zip_path, args.metadata, meta_rt, runtime=rt)
+        zip_size = os.path.getsize(zip_path)
+        zip_sha256 = _sha256_file(zip_path)
 
-    packages_doc = _build_packages_json(
-        release_metadata=release_metadata,
-        version=version,
-        download_url=download_url,
-        zip_size=zip_size,
-        install_size=install_size,
-        zip_sha256=zip_sha256,
-    )
+        if args.download_url and len(runtimes) == 1:
+            download_url = args.download_url
+        elif tag and args.github_repo:
+            download_url = f"https://github.com/{args.github_repo}/releases/download/{tag}/{zip_name}"
+        else:
+            download_url = f"http://localhost:8000/{zip_name}"
+
+        entry = copy.deepcopy(meta_rt["versions"][0])
+        entry["download_url"] = download_url
+        entry["download_sha256"] = zip_sha256
+        entry["download_size"] = zip_size
+        entry["install_size"] = install_size
+        version_entries.append(entry)
+        built_zips.append((rt, zip_path, download_url))
+
+    release_metadata = copy.deepcopy(template_metadata)
+    packages_doc = _build_packages_json_multi(release_metadata, version_entries)
     packages_path = os.path.join(args.output_dir, "packages.json")
     _write_json(packages_path, packages_doc)
 
@@ -402,17 +432,20 @@ def main() -> None:
     _write_json(repository_path, repository_doc)
 
     print("Prepared PCM assets:")
-    print(f"  {zip_path}")
+    for _, zp, _ in built_zips:
+        print(f"  {zp}")
     print(f"  {packages_path}")
     print(f"  {repository_path}")
     if resources_ref:
         print(f"  {resources_zip_path}")
     print(f"Version: {version}")
-    print(f"Download URL in packages.json: {download_url}")
+    for rt, _, durl in built_zips:
+        print(f"Download URL ({rt}): {durl}")
     print(f"Packages URL in repository.json: {packages_url}")
 
     if args.install:
-        dest = _install(zip_path, kicad_ver=args.kicad_ver)
+        target_zip = built_zips[-1][1]
+        dest = _install(target_zip, kicad_ver=args.kicad_ver)
         print(f"Installed to: {dest}")
         print("Restart KiCad to load the updated plugin.")
 
