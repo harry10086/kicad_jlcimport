@@ -162,16 +162,18 @@ def _get_pcm_icon_data() -> bytes:
 def _make_runtime_metadata(template_metadata: Dict, base_version: str, runtime: str) -> Dict:
     """Create a metadata.json dict tailored for a specific runtime ('swig' or 'ipc').
 
-    SWIG targets KiCad 8.0–10.99 with *base_version* (e.g. '2.0.0').
-    IPC targets KiCad 11.0+ with '<base_version>.1' (e.g. '2.0.0.1') so both
-    entries can coexist in the same packages.json with distinct pure-numeric
-    PCM version strings.
+    KiCad PCM version strings must match ``^\\d{1,4}(\\.\\d{1,4}(\\.\\d{1,6})?)?$``
+    (at most 3 numeric parts) and be unique per package.
+    - SWIG targets KiCad 8.0–10.99 with *base_version* (e.g. '2.0.0').
+    - IPC targets KiCad 11.0+ with ``major.minor.(patch+1000)`` (e.g. '2.0.1000').
     """
     meta = copy.deepcopy(template_metadata)
     entry = meta["versions"][0]
     if runtime == "ipc":
         parts = base_version.split(".")
-        ipc_version = base_version if len(parts) >= 4 else f"{base_version}.1"
+        while len(parts) < 3:
+            parts.append("0")
+        ipc_version = f"{parts[0]}.{parts[1]}.{int(parts[2]) + 1000}"
         entry["version"] = ipc_version
         entry["kicad_version"] = "11.0"
         entry.pop("kicad_version_max", None)
