@@ -10,11 +10,12 @@ permissions:
 
 jobs:
   build:
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: macos-latest
+          - os: macos-15
             platform: macos-arm64
           - os: ubuntu-24.04
             platform: linux-x86_64
@@ -24,13 +25,15 @@ jobs:
     runs-on: ${{ matrix.os }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Setup Python (Windows/macOS)
         if: runner.os != 'Linux'
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: pyproject.toml
 
       - name: Install system dependencies (Linux)
         if: runner.os == 'Linux'
@@ -46,7 +49,7 @@ jobs:
             echo "$HOME/.local/bin" >> $GITHUB_PATH
           else
             pip install setuptools==80.10.2 wheel
-            pip install wxPython==4.2.4
+            pip install --only-binary wxPython wxPython==4.2.4
             pip install pyinstaller==6.18.0 pyinstaller-hooks-contrib==2026.0 textual==7.5.0 "textual-image[textual]==0.8.5" Pillow==12.1.0 kicad-python>=0.8.0 truststore
           fi
 
@@ -87,7 +90,7 @@ jobs:
           Compress-Archive -Path jlcimport-gui -DestinationPath jlcimport-gui-${{ matrix.platform }}.zip
 
       - name: Upload artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: binaries-${{ matrix.platform }}
           path: |
@@ -97,7 +100,7 @@ jobs:
   pcm:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Resolve release metadata
         id: release_meta
@@ -115,7 +118,7 @@ jobs:
             --output-dir .
 
       - name: Upload PCM artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: pcm-zip
           path: |
@@ -130,7 +133,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v5
         with:
           merge-multiple: true
 
