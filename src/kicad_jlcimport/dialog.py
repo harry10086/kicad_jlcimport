@@ -2257,7 +2257,7 @@ class JLCImportDialog(wx.Dialog):
         search_func = self._get_search_func()
         threading.Thread(
             target=self._fetch_search_results,
-            args=(keyword, request_id, 1, 60, search_func),
+            args=(keyword, request_id, 1, 100, search_func),
             daemon=True,
         ).start()
 
@@ -2277,7 +2277,7 @@ class JLCImportDialog(wx.Dialog):
         search_func = self._get_search_func()
         threading.Thread(
             target=self._fetch_search_results,
-            args=(keyword, request_id, self._current_page, 30, search_func),
+            args=(keyword, request_id, self._current_page, 100, search_func),
             daemon=True,
         ).start()
 
@@ -2302,7 +2302,7 @@ class JLCImportDialog(wx.Dialog):
         self.search_btn.SetLabel("Search")
         self.search_btn.Enable()
 
-    def _fetch_search_results(self, keyword, request_id, page=1, page_size=60, search_func=None):
+    def _fetch_search_results(self, keyword, request_id, page=1, page_size=100, search_func=None):
         """Background thread: fetch search results from API."""
         if search_func is None:
             search_func = _api_module.search_components
@@ -2321,7 +2321,7 @@ class JLCImportDialog(wx.Dialog):
             if not self._closing:
                 wx.CallAfter(self._on_search_error, f"Unexpected error: {type(e).__name__}: {e}", request_id)
 
-    def _on_search_complete(self, result, request_id, page, page_size=60):
+    def _on_search_complete(self, result, request_id, page, page_size=100):
         """Handle search results on the main thread."""
         if request_id != self._search_request_id:
             return
