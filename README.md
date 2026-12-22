@@ -5,11 +5,12 @@ JLCImport is a KiCad action plugin that imports symbols, footprints, and 3D mode
 ## Features
 
 - **2.0 IPC 联动与实时放置**：支持 KiCad 9/10/11 IPC API (`kicad-python`)，一键注入原理图或将 PCB 封装直接挂接至鼠标光标即点即放。
-- **立创国内高速搜索**：基于 `lceda.cn` + `pro.lceda.cn` 批量标签补全，免登录直连，支持中文搜索、人民币实时价格/库存与基础库/扩展库精准标识。
+- **立创国内高速搜索**：支持中文搜索、人民币实时价格/库存与基础库/扩展库精准标识。
 - **三图并列实时预览**：主界面左侧同时展示 220×220 实物图、居中原理图符号与 PCB 封装预览，点击任意图即可放大并支持左右切换。
 - **浮动抽屉与系统托盘**：可作为桌面常驻抽屉栏（边缘停靠）或托盘小工具运行，支持全局快捷键唤醒。
 - **首页扁平化交互**：封装选择（立创/官方库）与 3D 格式（STEP/WRL/双格式）移至主界面直选，免去次级弹窗打断。
 - **库路径环境变量支持**：原生支持 `${KICAD_JLC_DIR}` 与 `${KICAD_JLC_3D_DIR}`，团队协作与跨设备迁移免路径重配。
+
 - Imports symbol, footprint, and 3D model data in one step.
 - Works with project libraries or global KiCad libraries.
 - Includes searchable part lookup with stock and type filtering.
